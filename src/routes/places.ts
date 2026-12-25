@@ -1,0 +1,60 @@
+import { Router, Request, Response } from 'express';
+import { pool } from '../db/pool';
+import { requireAuth } from '../middleware/auth';
+
+const router = Router();
+
+// GET /places
+router.get('/', requireAuth, async (req: Request, res: Response) => {
+  const { rows } = await pool.query(
+    'SELECT * FROM saved_places WHERE user_id = $1 ORDER BY created_at',
+    [req.userId]
+  );
+  res.json(rows.map(formatPlace));
+});
+
+// POST /places
+router.post('/', requireAuth, async (req: Request, res: Response) => {
+  const { name, icon, location } = req.body;
+  if (!name || !location?.latitude || !location?.longitude || !location?.address) {
+    res.status(400).json({ message: 'name and location (latitude, longitude, address) are required' });
+    return;
+  }
+
+  const { rows } = await pool.query(
+    `INSERT INTO saved_places (user_id, name, icon, location_lat, location_lng, location_address, location_name)
+     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+    [req.userId, name, icon || 'star', location.latitude, location.longitude, location.address, location.name || null]
+  );
+
+  res.status(201).json(formatPlace(rows[0]));
+});
+
+// DELETE /places/:id
+router.delete('/:id', requireAuth, async (req: Request, res: Response) => {
+  const { rowCount } = await pool.query(
+    'DELETE FROM saved_places WHERE id = $1 AND user_id = $2',
+    [req.params.id, req.userId]
+  );
+  if (!rowCount) {
+    res.status(404).json({ message: 'Place not found' });
+    return;
+  }
+  res.json({ message: 'Deleted' });
+});
+
+function formatPlace(row: any) {
+  return {
+    id: row.id,
+    name: row.name,
+    icon: row.icon,
+    location: {
+      latitude: parseFloat(row.location_lat),
+      longitude: parseFloat(row.location_lng),
+      address: row.location_address,
+      name: row.location_name || undefined,
+    },
+  };
+}
+
+export default router;
