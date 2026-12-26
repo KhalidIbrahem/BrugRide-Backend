@@ -1,8 +1,14 @@
 import { Router, Request, Response } from 'express';
 import { pool } from '../db/pool';
 import { requireAuth } from '../middleware/auth';
+import { isUuid } from '../utils/validate';
 
 const router = Router();
+
+router.param('id', (_req, res, next, id) => {
+  if (isUuid(id)) next();
+  else res.status(404).json({ message: 'Not found' });
+});
 
 // GET /payments
 router.get('/', requireAuth, async (req: Request, res: Response) => {
@@ -15,16 +21,16 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
 
 // POST /payments
 router.post('/', requireAuth, async (req: Request, res: Response) => {
-  const { type, label, last4 } = req.body;
-  if (!type || !label) {
-    res.status(400).json({ message: 'type and label are required' });
+  // Cards need a payment provider (e.g. Stripe or Mollie). Until one is connected only cash is real.
+  if (req.body?.type !== 'cash') {
+    res.status(400).json({ message: 'Only cash payment is available at the moment.' });
     return;
   }
 
   const { rows } = await pool.query(
     `INSERT INTO payment_methods (user_id, type, label, last4)
      VALUES ($1, $2, $3, $4) RETURNING *`,
-    [req.userId, type, label, last4 || null]
+    [req.userId, 'cash', 'Cash', null]
   );
 
   res.status(201).json(formatPayment(rows[0]));
@@ -45,9 +51,9 @@ router.delete('/:id', requireAuth, async (req: Request, res: Response) => {
 
 // POST /payments/:id/default
 router.post('/:id/default', requireAuth, async (req: Request, res: Response) => {
-  await pool.query('UPDATE payment_methods SET is_default = false WHERE user_id = $1', [req.userId]);
   const { rowCount } = await pool.query(
-    'UPDATE payment_methods SET is_default = true WHERE id = $1 AND user_id = $2',
+    `UPDATE payment_methods SET is_default = (id = $1)
+     WHERE user_id = $2 AND EXISTS (SELECT 1 FROM payment_methods WHERE id = $1 AND user_id = $2)`,
     [req.params.id, req.userId]
   );
   if (!rowCount) {

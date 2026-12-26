@@ -1,8 +1,8 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
-import { config } from './config';
+import { rateLimit } from 'express-rate-limit';
+import { assertProductionConfig, config, emailConfigured } from './config';
 import { runMigrations } from './db/migrate';
 
 import authRoutes from './routes/auth';
@@ -10,30 +10,40 @@ import ridesRoutes from './routes/rides';
 import paymentsRoutes from './routes/payments';
 import placesRoutes from './routes/places';
 import safetyRoutes from './routes/safety';
+import geoRoutes from './routes/geo';
+import { webApp } from './web';
 
 const app = express();
+app.set('trust proxy', config.trustProxy);
 
 // Security
-app.use(helmet());
-app.use(cors({ origin: '*' }));
-app.use(express.json({ limit: '1mb' }));
-
-// Rate limiting
-app.use('/v1/auth/code', rateLimit({
-  windowMs: 15 * 60_000,
-  max: 5,
-  message: { message: 'Too many verification requests. Try again in 15 minutes.' },
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      // Forcing https would break the app on a local network address
+      upgradeInsecureRequests: config.publicUrl.startsWith('https://') ? [] : null,
+    },
+  },
 }));
+app.use('/v1', cors({ origin: '*' }));
+app.use('/v1', express.json({ limit: '100kb' }));
 
-app.use('/v1', rateLimit({
-  windowMs: 60_000,
-  max: 100,
-  message: { message: 'Too many requests. Please slow down.' },
-}));
+const limit = (windowMs: number, max: number, message: string) =>
+  rateLimit({ windowMs, limit: max, standardHeaders: true, legacyHeaders: false, message: { message } });
+
+// Per address; auth.ts also limits per email, so a shared hotel Wi-Fi is not locked out
+app.use('/v1/auth/code', limit(15 * 60_000, 20, 'Too many verification requests. Try again in 15 minutes.'));
+app.use('/v1/auth/verify', limit(15 * 60_000, 50, 'Too many attempts. Try again in 15 minutes.'));
+app.use('/v1', limit(60_000, 200, 'Too many requests. Please slow down.'));
 
 // Health check
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'brugride-api', version: '1.0.0' });
+});
+
+// What the app needs to know before sign-in
+app.get('/v1/config', (_req, res) => {
+  res.json({ demoRides: config.demoRides });
 });
 
 // API v1 routes
@@ -42,26 +52,40 @@ app.use('/v1/rides', ridesRoutes);
 app.use('/v1/payments', paymentsRoutes);
 app.use('/v1/places', placesRoutes);
 app.use('/v1/safety', safetyRoutes);
+app.use('/v1/geo', geoRoutes);
+app.use('/v1', (_req, res) => {
+  res.status(404).json({ message: 'Not found' });
+});
 
-// 404
+// Customer app + install page
+app.use(webApp());
+
 app.use((_req, res) => {
   res.status(404).json({ message: 'Not found' });
 });
 
 // Error handler
-app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (err.status >= 400 && err.status < 500) {
+    res.status(err.status).json({ message: 'Invalid request' });
+    return;
+  }
   console.error('Unhandled error:', err);
   res.status(500).json({ message: 'Internal server error' });
 });
 
 async function start() {
+  assertProductionConfig();
   await runMigrations();
   app.listen(config.port, () => {
     console.log(`BrugRide API running on port ${config.port} [${config.nodeEnv}]`);
+    console.log(`Install page with QR code: ${config.publicUrl}/install`);
+    if (config.demoRides) console.log('Demo rides are ON: drivers and trips are simulated.');
+    if (!emailConfigured) console.log('Email is NOT set up: sign-in codes are printed here instead.');
   });
 }
 
 start().catch((err) => {
-  console.error('Failed to start server:', err);
+  console.error('Failed to start server:', err.message);
   process.exit(1);
 });

@@ -1,9 +1,16 @@
 import { Router, Request, Response } from 'express';
 import { pool } from '../db/pool';
 import { requireAuth } from '../middleware/auth';
+import { config } from '../config';
+import { isText, isUuid } from '../utils/validate';
 import { v4 as uuidv4 } from 'uuid';
 
 const router = Router();
+
+router.param('id', (_req, res, next, id) => {
+  if (isUuid(id)) next();
+  else res.status(404).json({ message: 'Not found' });
+});
 
 // GET /safety/contacts
 router.get('/contacts', requireAuth, async (req: Request, res: Response) => {
@@ -17,7 +24,7 @@ router.get('/contacts', requireAuth, async (req: Request, res: Response) => {
 // POST /safety/contacts
 router.post('/contacts', requireAuth, async (req: Request, res: Response) => {
   const { name, phone } = req.body;
-  if (!name || !phone) {
+  if (!isText(name, 100) || !isText(phone, 50)) {
     res.status(400).json({ message: 'name and phone are required' });
     return;
   }
@@ -46,7 +53,7 @@ router.delete('/contacts/:id', requireAuth, async (req: Request, res: Response) 
 // POST /safety/sos
 router.post('/sos', requireAuth, async (req: Request, res: Response) => {
   const { rideId } = req.body;
-  if (!rideId) {
+  if (!isUuid(rideId)) {
     res.status(400).json({ message: 'rideId is required' });
     return;
   }
@@ -65,16 +72,16 @@ router.post('/sos', requireAuth, async (req: Request, res: Response) => {
     [rideId, req.userId]
   );
 
-  // In production: notify emergency services, alert operations team, SMS emergency contacts
+  // This only records the event. It does NOT contact anyone, so the reply must say so.
   console.log(`[SOS] User ${req.userId} triggered SOS for ride ${rideId}`);
 
-  res.json({ message: 'SOS triggered. Emergency services have been notified.' });
+  res.json({ message: 'SOS recorded. Call 112 now for emergency help.' });
 });
 
 // POST /safety/share
 router.post('/share', requireAuth, async (req: Request, res: Response) => {
   const { rideId, contacts } = req.body;
-  if (!rideId || !contacts?.length) {
+  if (!isUuid(rideId) || !Array.isArray(contacts) || !contacts.length || contacts.length > 20 || !contacts.every(c => isText(c, 100))) {
     res.status(400).json({ message: 'rideId and contacts are required' });
     return;
   }
@@ -94,7 +101,7 @@ router.post('/share', requireAuth, async (req: Request, res: Response) => {
     [rideId, req.userId, shareToken, contacts]
   );
 
-  const shareUrl = `https://brugride.be/track/${shareToken}`;
+  const shareUrl = `${config.publicUrl}/track/${shareToken}`;
 
   // In production: send SMS/email to contacts with the share URL
 

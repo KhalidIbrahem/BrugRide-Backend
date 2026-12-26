@@ -1,14 +1,61 @@
 import { Router, Request, Response } from 'express';
 import { pool } from '../db/pool';
 import { requireAuth } from '../middleware/auth';
+import { config } from '../config';
+import { isCoord, isText, isUuid } from '../utils/validate';
 import { calculateFare, haversineDistance, estimateDuration } from '../utils/fare';
 
 const router = Router();
+const VEHICLE_TYPES = ['standard', 'comfort', 'vip'];
+
+router.param('id', (_req, res, next, id) => {
+  if (isUuid(id)) next();
+  else res.status(404).json({ message: 'Ride not found' });
+});
+
+/** Demo mode only: move a ride along by its age, so the whole flow can be tried without a driver. */
+async function advanceDemoRide(rideId: string, userId: string) {
+  if (!config.demoRides) return;
+  const { rows } = await pool.query(
+    `UPDATE rides r SET status = s.next,
+       completed_at = CASE WHEN s.next = 'completed' THEN NOW() ELSE NULL END
+     FROM (
+       SELECT id, status AS prev, CASE
+         WHEN created_at < NOW() - INTERVAL '40 seconds' THEN 'completed'
+         WHEN created_at < NOW() - INTERVAL '20 seconds' THEN 'in_progress'
+         WHEN created_at < NOW() - INTERVAL '8 seconds' THEN 'driver_arriving'
+         ELSE 'driver_assigned' END AS next
+       FROM rides WHERE id = $1 AND user_id = $2 AND driver_id IS NOT NULL
+         AND status IN ('driver_assigned', 'driver_arriving', 'in_progress')
+       FOR UPDATE
+     ) s WHERE r.id = s.id AND s.prev <> s.next
+     RETURNING r.status, r.driver_id`,
+    [rideId, userId]
+  );
+  if (rows[0]?.status === 'completed') await recordCompletion(rows[0].driver_id, userId);
+}
+
+async function recordCompletion(driverId: string, userId: string) {
+  await pool.query('UPDATE drivers SET is_available = true, total_rides = total_rides + 1 WHERE id = $1', [driverId]);
+  await pool.query('UPDATE users SET total_rides = total_rides + 1 WHERE id = $1', [userId]);
+}
+
+/** Demo mode only: finish simulated trips nobody is watching any more, so their sample drivers are free again. */
+async function finishAbandonedDemoRides() {
+  if (!config.demoRides) return;
+  const { rows } = await pool.query(
+    `UPDATE rides SET status = 'completed', completed_at = NOW()
+     WHERE driver_id IS NOT NULL AND status IN ('driver_assigned', 'driver_arriving', 'in_progress')
+       AND created_at < NOW() - INTERVAL '40 seconds'
+     RETURNING driver_id, user_id`
+  );
+  for (const r of rows) await recordCompletion(r.driver_id, r.user_id);
+}
 
 // POST /rides/estimate
 router.post('/estimate', requireAuth, async (req: Request, res: Response) => {
   const { pickup, dropoff } = req.body;
-  if (!pickup?.lat || !pickup?.lng || !dropoff?.lat || !dropoff?.lng) {
+  if (!isCoord(pickup?.lat, pickup?.lng) || !isCoord(dropoff?.lat, dropoff?.lng)) {
     res.status(400).json({ message: 'pickup and dropoff with lat/lng are required' });
     return;
   }
@@ -33,10 +80,26 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
     vehicleType, paymentMethodId,
   } = req.body;
 
-  if (!pickupLat || !pickupAddress || !dropoffLat || !dropoffAddress || !vehicleType) {
-    res.status(400).json({ message: 'Missing required ride fields' });
+  if (!isCoord(pickupLat, pickupLng) || !isCoord(dropoffLat, dropoffLng) ||
+      !isText(pickupAddress, 300) || !isText(dropoffAddress, 300) || !VEHICLE_TYPES.includes(vehicleType)) {
+    res.status(400).json({ message: 'Missing or invalid ride details' });
     return;
   }
+
+  await finishAbandonedDemoRides();
+  const { rowCount: stillActive } = await pool.query(
+    `SELECT 1 FROM rides WHERE user_id = $1 AND status NOT IN ('completed', 'cancelled') LIMIT 1`,
+    [req.userId]
+  );
+  if (stillActive) {
+    res.status(409).json({ message: 'You already have a ride in progress.' });
+    return;
+  }
+
+  // A payment method must belong to the customer who is booking.
+  const { rows: payment } = isUuid(paymentMethodId)
+    ? await pool.query('SELECT id FROM payment_methods WHERE id = $1 AND user_id = $2', [paymentMethodId, req.userId])
+    : { rows: [] };
 
   const distance = haversineDistance(pickupLat, pickupLng, dropoffLat, dropoffLng);
   const duration = estimateDuration(distance);
@@ -50,7 +113,7 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
     [req.userId, pickupLat, pickupLng, pickupAddress,
      dropoffLat, dropoffLng, dropoffAddress, vehicleType,
      fare, Math.round(distance * 100) / 100, duration,
-     paymentMethodId && paymentMethodId.match(/^[0-9a-f-]{36}$/) ? paymentMethodId : null]
+     payment[0]?.id ?? null]
   );
 
   // Auto-assign an available driver matching the vehicle type
@@ -59,7 +122,7 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
      WHERE id = (
        SELECT id FROM drivers
        WHERE is_available = true AND vehicle_type = $1
-       ORDER BY random() LIMIT 1
+       ORDER BY random() LIMIT 1 FOR UPDATE SKIP LOCKED
      )
      RETURNING *`,
     [vehicleType]
@@ -81,6 +144,7 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
 
 // GET /rides/:id
 router.get('/:id', requireAuth, async (req: Request, res: Response) => {
+  await advanceDemoRide(req.params.id as string, req.userId!);
   const ride = await getRideWithDetails(req.params.id as string);
   if (!ride || (ride as any)._userId !== req.userId) {
     res.status(404).json({ message: 'Ride not found' });
@@ -92,12 +156,12 @@ router.get('/:id', requireAuth, async (req: Request, res: Response) => {
 
 // POST /rides/:id/cancel
 router.post('/:id/cancel', requireAuth, async (req: Request, res: Response) => {
-  const { reason } = req.body;
+  const reason = isText(req.body?.reason, 500) ? req.body.reason : null;
   const { rows } = await pool.query(
     `UPDATE rides SET status = 'cancelled', cancel_reason = $1
      WHERE id = $2 AND user_id = $3 AND status IN ('searching', 'driver_assigned', 'driver_arriving')
      RETURNING *`,
-    [reason || null, req.params.id, req.userId]
+    [reason, req.params.id, req.userId]
   );
 
   if (!rows.length) {
@@ -109,14 +173,14 @@ router.post('/:id/cancel', requireAuth, async (req: Request, res: Response) => {
     await pool.query('UPDATE drivers SET is_available = true WHERE id = $1', [rows[0].driver_id]);
   }
 
-  const ride = await getRideWithDetails(rows[0].id);
-  res.json(ride);
+  const { _userId, ...result } = (await getRideWithDetails(rows[0].id)) as any;
+  res.json(result);
 });
 
 // POST /rides/:id/rate
 router.post('/:id/rate', requireAuth, async (req: Request, res: Response) => {
   const { rating, comment } = req.body;
-  if (!rating || rating < 1 || rating > 5) {
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
     res.status(400).json({ message: 'Rating must be between 1 and 5' });
     return;
   }
@@ -125,7 +189,7 @@ router.post('/:id/rate', requireAuth, async (req: Request, res: Response) => {
     `UPDATE rides SET rating = $1, rating_comment = $2
      WHERE id = $3 AND user_id = $4 AND status = 'completed'
      RETURNING driver_id`,
-    [rating, comment || null, req.params.id, req.userId]
+    [rating, isText(comment, 1000) ? comment : null, req.params.id, req.userId]
   );
 
   if (!rows.length) {
@@ -145,7 +209,7 @@ router.post('/:id/rate', requireAuth, async (req: Request, res: Response) => {
   res.json({ message: 'Rating submitted' });
 });
 
-// GET /rides/history
+// GET /rides?page=1 — ride history
 router.get('/', requireAuth, async (req: Request, res: Response) => {
   const page = Math.max(1, parseInt(req.query.page as string) || 1);
   const limit = 20;

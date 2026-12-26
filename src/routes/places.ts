@@ -1,8 +1,14 @@
 import { Router, Request, Response } from 'express';
 import { pool } from '../db/pool';
 import { requireAuth } from '../middleware/auth';
+import { isCoord, isText, isUuid } from '../utils/validate';
 
 const router = Router();
+
+router.param('id', (_req, res, next, id) => {
+  if (isUuid(id)) next();
+  else res.status(404).json({ message: 'Not found' });
+});
 
 // GET /places
 router.get('/', requireAuth, async (req: Request, res: Response) => {
@@ -16,7 +22,7 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
 // POST /places
 router.post('/', requireAuth, async (req: Request, res: Response) => {
   const { name, icon, location } = req.body;
-  if (!name || !location?.latitude || !location?.longitude || !location?.address) {
+  if (!isText(name, 100) || !isCoord(location?.latitude, location?.longitude) || !isText(location?.address, 300)) {
     res.status(400).json({ message: 'name and location (latitude, longitude, address) are required' });
     return;
   }
@@ -24,7 +30,7 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
   const { rows } = await pool.query(
     `INSERT INTO saved_places (user_id, name, icon, location_lat, location_lng, location_address, location_name)
      VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-    [req.userId, name, icon || 'star', location.latitude, location.longitude, location.address, location.name || null]
+    [req.userId, name, ['home', 'briefcase', 'star'].includes(icon) ? icon : 'star', location.latitude, location.longitude, location.address, location.name || null]
   );
 
   res.status(201).json(formatPlace(rows[0]));

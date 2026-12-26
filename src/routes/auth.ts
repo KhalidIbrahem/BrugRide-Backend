@@ -5,6 +5,7 @@ import { sendVerificationEmail } from '../utils/email';
 import { config } from '../config';
 import { requireAuth } from '../middleware/auth';
 import crypto from 'crypto';
+import { isEmail, isUuid } from '../utils/validate';
 
 const router = Router();
 
@@ -13,15 +14,32 @@ function generateCode(): string {
   return String(crypto.randomInt(0, max)).padStart(config.code.length, '0');
 }
 
+// Codes are stored hashed, so a database leak does not expose live codes.
+function hashCode(email: string, code: string): string {
+  return crypto.createHmac('sha256', config.jwt.secret).update(`${email}:${code}`).digest('hex');
+}
+
 // POST /auth/code — send verification code
 router.post('/code', async (req: Request, res: Response) => {
   const { email } = req.body;
-  if (!email || typeof email !== 'string') {
-    res.status(400).json({ message: 'Email is required' });
+  if (typeof email !== 'string' || !isEmail(email.trim())) {
+    res.status(400).json({ message: 'Please enter a valid email address.' });
     return;
   }
 
   const normalized = email.trim().toLowerCase();
+
+  await pool.query(`DELETE FROM verification_codes WHERE expires_at < NOW() - INTERVAL '1 day'`);
+  const { rows: recent } = await pool.query(
+    `SELECT COUNT(*)::int AS n FROM verification_codes
+     WHERE email = $1 AND created_at > NOW() - INTERVAL '15 minutes'`,
+    [normalized]
+  );
+  if (recent[0].n >= 5) {
+    res.status(429).json({ message: 'Too many codes requested. Try again in 15 minutes.' });
+    return;
+  }
+
   const code = generateCode();
   const expiresAt = new Date(Date.now() + config.code.expiryMinutes * 60_000);
 
@@ -29,18 +47,23 @@ router.post('/code', async (req: Request, res: Response) => {
     `INSERT INTO verification_codes (email, code, expires_at)
      VALUES ($1, $2, $3)
      RETURNING session_id`,
-    [normalized, code, expiresAt]
+    [normalized, hashCode(normalized, code), expiresAt]
   );
 
-  await sendVerificationEmail(normalized, code);
-
-  res.json({ sessionId: rows[0].session_id });
+  try {
+    const delivery = await sendVerificationEmail(normalized, code);
+    res.json({ sessionId: rows[0].session_id, delivery });
+  } catch (err) {
+    console.error('Verification email failed:', (err as Error).message);
+    await pool.query('DELETE FROM verification_codes WHERE session_id = $1', [rows[0].session_id]);
+    res.status(502).json({ message: "We couldn't send the email. Please try again in a moment." });
+  }
 });
 
 // POST /auth/verify — verify code and sign in
 router.post('/verify', async (req: Request, res: Response) => {
   const { sessionId, code, email } = req.body;
-  if (!sessionId || !code || !email) {
+  if (!isUuid(sessionId) || typeof code !== 'string' || typeof email !== 'string') {
     res.status(400).json({ message: 'sessionId, code, and email are required' });
     return;
   }
@@ -48,18 +71,26 @@ router.post('/verify', async (req: Request, res: Response) => {
   const normalized = email.trim().toLowerCase();
 
   const { rows: codeRows } = await pool.query(
-    `SELECT id FROM verification_codes
-     WHERE session_id = $1 AND code = $2 AND email = $3
-       AND used = false AND expires_at > NOW()`,
-    [sessionId, code, normalized]
+    `UPDATE verification_codes SET attempts = attempts + 1
+     WHERE session_id = $1 AND email = $2
+       AND used = false AND expires_at > NOW() AND attempts < $3
+     RETURNING id, code`,
+    [sessionId, normalized, config.code.maxAttempts]
   );
 
-  if (!codeRows.length) {
+  const matches = codeRows.length > 0 && crypto.timingSafeEqual(
+    crypto.createHash('sha256').update(codeRows[0].code).digest(),
+    crypto.createHash('sha256').update(hashCode(normalized, code)).digest()
+  );
+  // Only one request can turn the code from unused to used.
+  const claimed = matches && (await pool.query(
+    'UPDATE verification_codes SET used = true WHERE id = $1 AND used = false', [codeRows[0].id]
+  )).rowCount;
+
+  if (!claimed) {
     res.status(401).json({ message: 'Invalid or expired code' });
     return;
   }
-
-  await pool.query('UPDATE verification_codes SET used = true WHERE id = $1', [codeRows[0].id]);
 
   let { rows: userRows } = await pool.query('SELECT * FROM users WHERE email = $1', [normalized]);
 
@@ -98,6 +129,14 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
 // PATCH /auth/me
 router.patch('/me', requireAuth, async (req: Request, res: Response) => {
   const { firstName, lastName, phone } = req.body;
+  const invalid = [[firstName, 100], [lastName, 100], [phone, 50]].some(
+    ([v, max]) => v !== undefined && (typeof v !== 'string' || v.length > (max as number))
+  );
+  if (invalid) {
+    res.status(400).json({ message: 'Please check your profile details.' });
+    return;
+  }
+
   const updates: string[] = [];
   const values: any[] = [];
   let idx = 1;
@@ -131,6 +170,14 @@ router.patch('/me', requireAuth, async (req: Request, res: Response) => {
 
 // DELETE /auth/me
 router.delete('/me', requireAuth, async (req: Request, res: Response) => {
+  const { rowCount: active } = await pool.query(
+    `SELECT 1 FROM rides WHERE user_id = $1 AND status NOT IN ('completed', 'cancelled') LIMIT 1`,
+    [req.userId]
+  );
+  if (active) {
+    res.status(409).json({ message: 'Finish or cancel your current ride before deleting your account.' });
+    return;
+  }
   await pool.query('DELETE FROM users WHERE id = $1', [req.userId]);
   res.json({ message: 'Account deleted' });
 });

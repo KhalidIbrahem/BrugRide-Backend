@@ -1,4 +1,5 @@
 import { pool } from './pool';
+import { config } from '../config';
 
 const migration = `
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
@@ -137,19 +138,49 @@ CREATE TABLE IF NOT EXISTS ride_shares (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Seed some drivers for Bruges
+-- Verification codes: hashed, with a limited number of guesses
+ALTER TABLE verification_codes ALTER COLUMN code TYPE VARCHAR(64);
+ALTER TABLE verification_codes ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_verification_email ON verification_codes(email, created_at);
+
+-- Let an account be deleted together with its rides
+ALTER TABLE sos_events DROP CONSTRAINT IF EXISTS sos_events_ride_id_fkey,
+  ADD CONSTRAINT sos_events_ride_id_fkey FOREIGN KEY (ride_id) REFERENCES rides(id) ON DELETE CASCADE;
+ALTER TABLE sos_events DROP CONSTRAINT IF EXISTS sos_events_user_id_fkey,
+  ADD CONSTRAINT sos_events_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+ALTER TABLE ride_shares DROP CONSTRAINT IF EXISTS ride_shares_ride_id_fkey,
+  ADD CONSTRAINT ride_shares_ride_id_fkey FOREIGN KEY (ride_id) REFERENCES rides(id) ON DELETE CASCADE;
+ALTER TABLE ride_shares DROP CONSTRAINT IF EXISTS ride_shares_user_id_fkey,
+  ADD CONSTRAINT ride_shares_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+
+-- Earlier versions inserted the sample drivers again on every start: merge the copies
+UPDATE rides r SET driver_id = k.keep FROM (
+  SELECT id, first_value(id) OVER (PARTITION BY license_plate ORDER BY created_at, id) AS keep FROM drivers
+) k WHERE r.driver_id = k.id AND k.id <> k.keep;
+DELETE FROM drivers WHERE id IN (
+  SELECT id FROM (
+    SELECT id, row_number() OVER (PARTITION BY license_plate ORDER BY created_at, id) AS n FROM drivers
+  ) d WHERE n > 1
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_drivers_plate ON drivers(license_plate);
+`;
+
+// Sample drivers for demo mode. Their phone number is BrugRide's own line,
+// so nobody can call a stranger from the app.
+const demoDrivers = `
 INSERT INTO drivers (first_name, last_name, phone, vehicle_make, vehicle_model, vehicle_color, license_plate, vehicle_type, is_available, current_lat, current_lng)
 VALUES
-  ('Jan', 'De Vries', '+32478001001', 'Tesla', 'Model 3', 'Black', '1-ABC-234', 'standard', true, 51.2093, 3.2247),
-  ('Pieter', 'Janssen', '+32478001002', 'Mercedes', 'E-Class', 'Silver', '1-DEF-567', 'comfort', true, 51.2100, 3.2260),
-  ('Sophie', 'Peeters', '+32478001003', 'BMW', '7 Series', 'Black', '1-GHI-890', 'vip', true, 51.2080, 3.2230),
-  ('Marc', 'Willems', '+32478001004', 'Volkswagen', 'Passat', 'White', '1-JKL-123', 'standard', true, 51.2110, 3.2200),
-  ('Eva', 'Claes', '+32478001005', 'Audi', 'A6', 'Dark Blue', '1-MNO-456', 'comfort', true, 51.2070, 3.2280)
-ON CONFLICT DO NOTHING;
+  ('Jan', 'De Vries', '+32478085673', 'Tesla', 'Model 3', 'Black', '1-ABC-234', 'standard', true, 51.2093, 3.2247),
+  ('Pieter', 'Janssen', '+32478085673', 'Mercedes', 'E-Class', 'Silver', '1-DEF-567', 'comfort', true, 51.2100, 3.2260),
+  ('Sophie', 'Peeters', '+32478085673', 'BMW', '7 Series', 'Black', '1-GHI-890', 'vip', true, 51.2080, 3.2230),
+  ('Marc', 'Willems', '+32478085673', 'Volkswagen', 'Passat', 'White', '1-JKL-123', 'standard', true, 51.2110, 3.2200),
+  ('Eva', 'Claes', '+32478085673', 'Audi', 'A6', 'Dark Blue', '1-MNO-456', 'comfort', true, 51.2070, 3.2280)
+ON CONFLICT (license_plate) DO UPDATE SET phone = EXCLUDED.phone;
 `;
 
 export async function runMigrations() {
   console.log('Running database migrations...');
   await pool.query(migration);
+  if (config.demoRides) await pool.query(demoDrivers);
   console.log('Migrations complete.');
 }
