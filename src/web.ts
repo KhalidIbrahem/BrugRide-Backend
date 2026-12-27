@@ -73,6 +73,7 @@ function installPage(qr: string): string {
   </section>
 
   <section id="ios" hidden>
+    <h2>iPhone and iPad</h2>
     <ol>
       <li>Open this page in <b>Safari</b>.</li>
       <li>Tap the <b>Share</b> button.</li>
@@ -81,6 +82,7 @@ function installPage(qr: string): string {
   </section>
 
   <section id="android" hidden>
+    <h2>Android</h2>
     <button id="install" hidden>Install the app</button>
     <ol id="android-steps">
       <li>Open this page in <b>Chrome</b>.</li>

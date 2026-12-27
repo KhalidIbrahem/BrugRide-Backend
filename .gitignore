@@ -2,3 +2,6 @@ node_modules/
 dist/
 .env
 *.log
+# Web app built by scripts/build-web.sh on the hosting service
+web/
+.web-src/

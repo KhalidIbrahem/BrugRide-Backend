@@ -1,0 +1,61 @@
+# Render Blueprint for BrugRide: one web service (API, install page and the web app)
+# and its PostgreSQL database, both in Frankfurt.
+#
+# In Render: New > Blueprint > choose this repository. Render then asks for the four
+# values marked "sync: false" below; everything else is filled in from this file.
+services:
+  - type: web
+    name: brugride-app
+    runtime: node
+    plan: 0.5c-512mb
+    region: frankfurt
+    buildCommand: npm ci --include=dev && npm run build && npm run build:web
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    domains:
+      - app.brugride.be
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Where customers open the app; the install QR code and the ride links point here
+      - key: PUBLIC_URL
+        value: https://app.brugride.be
+      # The web app, built from the BrugRide-Mobile repository by `npm run build:web`
+      - key: WEB_DIR
+        value: ./web
+      - key: TRUST_PROXY
+        value: 1
+      - key: DATABASE_URL
+        fromDatabase:
+          name: brugride-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRES_IN
+        value: 30d
+      # Email (Brevo). In Brevo, also approve this service's outgoing addresses:
+      # Render > brugride-app > Connect > Outbound, then Brevo > Settings > Security > Authorized IPs
+      - key: SMTP_HOST
+        value: smtp-relay.brevo.com
+      - key: SMTP_PORT
+        value: 587
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: EMAIL_FROM
+        value: info@brugride.be
+      # Sign-in emails of the people who run BrugRide, separated by commas
+      - key: OWNER_EMAILS
+        sync: false
+      # Full name of the owner, who is the first driver
+      - key: OWNER_NAME
+        sync: false
+
+databases:
+  - name: brugride-db
+    plan: 0.1c-256mb
+    region: frankfurt
+    databaseName: brugride
+    user: brugride
