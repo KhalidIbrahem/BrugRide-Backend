@@ -1,5 +1,5 @@
 import { pool } from './pool';
-import { config } from '../config';
+import { company, config } from '../config';
 
 const migration = `
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
@@ -153,34 +153,92 @@ ALTER TABLE ride_shares DROP CONSTRAINT IF EXISTS ride_shares_ride_id_fkey,
 ALTER TABLE ride_shares DROP CONSTRAINT IF EXISTS ride_shares_user_id_fkey,
   ADD CONSTRAINT ride_shares_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
 
--- Earlier versions inserted the sample drivers again on every start: merge the copies
-UPDATE rides r SET driver_id = k.keep FROM (
-  SELECT id, first_value(id) OVER (PARTITION BY license_plate ORDER BY created_at, id) AS keep FROM drivers
-) k WHERE r.driver_id = k.id AND k.id <> k.keep;
-DELETE FROM drivers WHERE id IN (
-  SELECT id FROM (
-    SELECT id, row_number() OVER (PARTITION BY license_plate ORDER BY created_at, id) AS n FROM drivers
-  ) d WHERE n > 1
+-- Sample drivers of the first version carried made-up details: mark them as demo data
+ALTER TABLE drivers ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT false;
+UPDATE drivers SET is_demo = true
+  WHERE license_plate IN ('1-ABC-234', '1-DEF-567', '1-GHI-890', '1-JKL-123', '1-MNO-456') AND NOT is_demo;
+
+-- Real drivers, registered by the owner. Car details may follow later, so they can be empty.
+ALTER TABLE drivers ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE drivers ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE drivers ADD COLUMN IF NOT EXISTS permit_number VARCHAR(50);
+ALTER TABLE drivers ALTER COLUMN last_name SET DEFAULT '';
+ALTER TABLE drivers ALTER COLUMN vehicle_make SET DEFAULT '';
+ALTER TABLE drivers ALTER COLUMN vehicle_model SET DEFAULT '';
+ALTER TABLE drivers ALTER COLUMN vehicle_color SET DEFAULT '';
+ALTER TABLE drivers ALTER COLUMN license_plate SET DEFAULT '';
+ALTER TABLE drivers ALTER COLUMN vehicle_type SET DEFAULT 'sedan';
+DROP INDEX IF EXISTS idx_drivers_plate;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_drivers_plate_set ON drivers(license_plate) WHERE license_plate <> '';
+
+-- Vehicle classes now follow the website: sedan, vip, van, eco
+UPDATE drivers SET vehicle_type = 'sedan' WHERE vehicle_type IN ('standard', 'comfort');
+UPDATE rides SET vehicle_type = 'sedan' WHERE vehicle_type IN ('standard', 'comfort');
+
+-- Rides taken by phone have no app account: the owner enters the customer
+ALTER TABLE rides ALTER COLUMN user_id DROP NOT NULL;
+ALTER TABLE rides ALTER COLUMN pickup_lat DROP NOT NULL;
+ALTER TABLE rides ALTER COLUMN pickup_lng DROP NOT NULL;
+ALTER TABLE rides ALTER COLUMN dropoff_lat DROP NOT NULL;
+ALTER TABLE rides ALTER COLUMN dropoff_lng DROP NOT NULL;
+ALTER TABLE rides ADD COLUMN IF NOT EXISTS source VARCHAR(10) NOT NULL DEFAULT 'app';
+ALTER TABLE rides ADD COLUMN IF NOT EXISTS customer_name VARCHAR(200);
+ALTER TABLE rides ADD COLUMN IF NOT EXISTS customer_phone VARCHAR(50);
+ALTER TABLE rides ADD COLUMN IF NOT EXISTS customer_email VARCHAR(255);
+ALTER TABLE rides ADD COLUMN IF NOT EXISTS note TEXT;
+ALTER TABLE rides ADD COLUMN IF NOT EXISTS fixed_route VARCHAR(100);
+-- Secret address of the public "who is driving me" page
+ALTER TABLE rides ADD COLUMN IF NOT EXISTS track_token UUID NOT NULL DEFAULT gen_random_uuid();
+CREATE UNIQUE INDEX IF NOT EXISTS idx_rides_track ON rides(track_token);
+CREATE INDEX IF NOT EXISTS idx_ride_shares_token ON ride_shares(share_token);
+
+-- Every driver given to a ride, in order, with the details the customer was shown
+CREATE TABLE IF NOT EXISTS ride_driver_events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  ride_id UUID NOT NULL REFERENCES rides(id) ON DELETE CASCADE,
+  driver_id UUID REFERENCES drivers(id) ON DELETE SET NULL,
+  driver_name TEXT NOT NULL,
+  vehicle TEXT NOT NULL DEFAULT '',
+  license_plate TEXT NOT NULL DEFAULT '',
+  assigned_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_drivers_plate ON drivers(license_plate);
+CREATE INDEX IF NOT EXISTS idx_ride_driver_events_ride ON ride_driver_events(ride_id, created_at);
+
+-- Payment happens in the taxi (cash, card or Payconiq), not in the app
+UPDATE payment_methods SET label = 'Pay in the taxi' WHERE type = 'cash' AND label = 'Cash';
 `;
 
-// Sample drivers for demo mode. Their phone number is BrugRide's own line,
+// The owner of BrugRide drives himself, so he is the first driver. His name comes from the
+// settings file (OWNER_NAME), not from the code; car and number plate are added in the app.
+async function seedOwnerDriver() {
+  if (!config.ownerName) return;
+  const [firstName, ...rest] = config.ownerName.split(/\s+/);
+  await pool.query(
+    `INSERT INTO drivers (first_name, last_name, phone, is_owner)
+     SELECT $1, $2, $3, true
+     WHERE NOT EXISTS (SELECT 1 FROM drivers WHERE is_owner)`,
+    [firstName, rest.join(' '), company.phone],
+  );
+}
+
+// Sample drivers for demo mode only. Their phone number is BrugRide's own line,
 // so nobody can call a stranger from the app.
 const demoDrivers = `
-INSERT INTO drivers (first_name, last_name, phone, vehicle_make, vehicle_model, vehicle_color, license_plate, vehicle_type, is_available, current_lat, current_lng)
+INSERT INTO drivers (first_name, last_name, phone, vehicle_make, vehicle_model, vehicle_color, license_plate, vehicle_type, is_available, is_demo, current_lat, current_lng)
 VALUES
-  ('Jan', 'De Vries', '+32478085673', 'Tesla', 'Model 3', 'Black', '1-ABC-234', 'standard', true, 51.2093, 3.2247),
-  ('Pieter', 'Janssen', '+32478085673', 'Mercedes', 'E-Class', 'Silver', '1-DEF-567', 'comfort', true, 51.2100, 3.2260),
-  ('Sophie', 'Peeters', '+32478085673', 'BMW', '7 Series', 'Black', '1-GHI-890', 'vip', true, 51.2080, 3.2230),
-  ('Marc', 'Willems', '+32478085673', 'Volkswagen', 'Passat', 'White', '1-JKL-123', 'standard', true, 51.2110, 3.2200),
-  ('Eva', 'Claes', '+32478085673', 'Audi', 'A6', 'Dark Blue', '1-MNO-456', 'comfort', true, 51.2070, 3.2280)
-ON CONFLICT (license_plate) DO UPDATE SET phone = EXCLUDED.phone;
+  ('Jan', 'De Vries', '+32478085673', 'Tesla', 'Model 3', 'Black', '1-ABC-234', 'eco', true, true, 51.2093, 3.2247),
+  ('Pieter', 'Janssen', '+32478085673', 'Mercedes', 'E-Class', 'Silver', '1-DEF-567', 'sedan', true, true, 51.2100, 3.2260),
+  ('Sophie', 'Peeters', '+32478085673', 'BMW', '7 Series', 'Black', '1-GHI-890', 'vip', true, true, 51.2080, 3.2230),
+  ('Marc', 'Willems', '+32478085673', 'Volkswagen', 'Passat', 'White', '1-JKL-123', 'sedan', true, true, 51.2110, 3.2200),
+  ('Eva', 'Claes', '+32478085673', 'Audi', 'A6', 'Dark Blue', '1-MNO-456', 'sedan', true, true, 51.2070, 3.2280)
+ON CONFLICT (license_plate) WHERE license_plate <> '' DO UPDATE SET phone = EXCLUDED.phone, is_demo = true;
 `;
 
 export async function runMigrations() {
   console.log('Running database migrations...');
   await pool.query(migration);
+  await seedOwnerDriver();
   if (config.demoRides) await pool.query(demoDrivers);
   console.log('Migrations complete.');
 }

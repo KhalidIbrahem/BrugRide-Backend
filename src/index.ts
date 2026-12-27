@@ -2,7 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
-import { assertProductionConfig, config, emailConfigured } from './config';
+import { assertProductionConfig, company, config, emailConfigured } from './config';
 import { runMigrations } from './db/migrate';
 
 import authRoutes from './routes/auth';
@@ -11,6 +11,9 @@ import paymentsRoutes from './routes/payments';
 import placesRoutes from './routes/places';
 import safetyRoutes from './routes/safety';
 import geoRoutes from './routes/geo';
+import ownerRoutes from './routes/owner';
+import { publishedRates } from './utils/fare';
+import { trackPage } from './track';
 import { webApp } from './web';
 
 const app = express();
@@ -35,6 +38,7 @@ const limit = (windowMs: number, max: number, message: string) =>
 app.use('/v1/auth/code', limit(15 * 60_000, 20, 'Too many verification requests. Try again in 15 minutes.'));
 app.use('/v1/auth/verify', limit(15 * 60_000, 50, 'Too many attempts. Try again in 15 minutes.'));
 app.use('/v1', limit(60_000, 200, 'Too many requests. Please slow down.'));
+app.use('/track', limit(60_000, 60, 'Too many requests. Please slow down.'));
 
 // Health check
 app.get('/health', (_req, res) => {
@@ -43,7 +47,12 @@ app.get('/health', (_req, res) => {
 
 // What the app needs to know before sign-in
 app.get('/v1/config', (_req, res) => {
-  res.json({ demoRides: config.demoRides });
+  res.json({ demoRides: config.demoRides, company });
+});
+
+// Vehicle classes and fixed rates, as published on brugride.be
+app.get('/v1/rates', (_req, res) => {
+  res.json(publishedRates());
 });
 
 // API v1 routes
@@ -53,9 +62,13 @@ app.use('/v1/payments', paymentsRoutes);
 app.use('/v1/places', placesRoutes);
 app.use('/v1/safety', safetyRoutes);
 app.use('/v1/geo', geoRoutes);
+app.use('/v1/owner', ownerRoutes);
 app.use('/v1', (_req, res) => {
   res.status(404).json({ message: 'Not found' });
 });
+
+// Public page that shows who is driving a ride
+app.use(trackPage());
 
 // Customer app + install page
 app.use(webApp());
@@ -81,6 +94,8 @@ async function start() {
     console.log(`BrugRide API running on port ${config.port} [${config.nodeEnv}]`);
     console.log(`Install page with QR code: ${config.publicUrl}/install`);
     if (config.demoRides) console.log('Demo rides are ON: drivers and trips are simulated.');
+    else if (config.ownerEmails.length) console.log(`Bookings go to the owner: ${config.ownerEmails.join(', ')}`);
+    else console.log('OWNER_EMAILS is NOT set: nobody can give rides to a driver. Add it to .env.');
     if (!emailConfigured) console.log('Email is NOT set up: sign-in codes are printed here instead.');
   });
 }

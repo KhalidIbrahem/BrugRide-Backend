@@ -31,9 +31,19 @@ export const config = {
   /** Number of proxies in front of the server (1 on most hosts). */
   trustProxy: parseInt(process.env.TRUST_PROXY || '0', 10),
   /** Demo mode: sample drivers, and rides that progress on their own. Never real cars. */
-  demoRides: (process.env.DEMO_RIDES ?? (nodeEnv === 'production' ? 'false' : 'true')) === 'true',
+  demoRides: process.env.DEMO_RIDES === 'true',
+  /**
+   * Sign-in emails of the people who run BrugRide. They see every booking,
+   * register drivers and decide who drives each ride.
+   */
+  ownerEmails: (process.env.OWNER_EMAILS || '')
+    .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean),
+  /** Full name of the owner, who also drives. Added as the first driver when the database is set up. */
+  ownerName: (process.env.OWNER_NAME || '').trim(),
 
   geocoderUrl: (process.env.GEOCODER_URL || 'https://photon.komoot.io').replace(/\/+$/, ''),
+  /** Driving distance and time between two points (OSRM API). */
+  routerUrl: (process.env.ROUTER_URL || 'https://router.project-osrm.org').replace(/\/+$/, ''),
 
   db: {
     url: process.env.DATABASE_URL || 'postgresql://brugride:brugride@localhost:5432/brugride',
@@ -59,6 +69,18 @@ export const config = {
   },
 };
 
+/** Contact details as published on brugride.be. */
+export const company = {
+  name: 'BrugRide',
+  phone: '+32478085673',
+  phoneDisplay: '+32 478 08 56 73',
+  email: 'info@brugride.be',
+  address: 'Stationsplein 1, 8000 Brugge, Belgium',
+  website: 'https://www.brugride.be',
+};
+
+export const isOwnerEmail = (email: string) => config.ownerEmails.includes(email.trim().toLowerCase());
+
 export const emailConfigured = Boolean(
   config.smtp.host && config.smtp.user && config.smtp.pass && config.smtp.from
 );
@@ -72,5 +94,8 @@ export function assertProductionConfig() {
   }
   if (!emailConfigured) problems.push('SMTP_HOST, SMTP_USER, SMTP_PASS and EMAIL_FROM are required');
   if (!process.env.PUBLIC_URL?.startsWith('https://')) problems.push('PUBLIC_URL must be an https:// address');
+  if (!config.demoRides && !config.ownerEmails.length) {
+    problems.push('OWNER_EMAILS is required: without an owner nobody can give a ride to a driver');
+  }
   if (problems.length) throw new Error(`Invalid production configuration:\n- ${problems.join('\n- ')}`);
 }

@@ -21,16 +21,16 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
 
 // POST /payments
 router.post('/', requireAuth, async (req: Request, res: Response) => {
-  // Cards need a payment provider (e.g. Stripe or Mollie). Until one is connected only cash is real.
+  // Customers pay the driver in the taxi (cash, card or Payconiq). Paying in the app needs a payment provider.
   if (req.body?.type !== 'cash') {
-    res.status(400).json({ message: 'Only cash payment is available at the moment.' });
+    res.status(400).json({ message: 'Payment is made in the taxi: cash, card or Payconiq.' });
     return;
   }
 
   const { rows } = await pool.query(
     `INSERT INTO payment_methods (user_id, type, label, last4)
      VALUES ($1, $2, $3, $4) RETURNING *`,
-    [req.userId, 'cash', 'Cash', null]
+    [req.userId, 'cash', 'Pay in the taxi', null]
   );
 
   res.status(201).json(formatPayment(rows[0]));

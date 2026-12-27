@@ -1,0 +1,122 @@
+import { pool } from '../db/pool';
+import { config } from '../config';
+
+/** One ride with its driver, payment method, customer and the list of drivers it has had. */
+export const RIDE_SELECT = `
+  SELECT r.*,
+    d.first_name AS d_first_name, d.last_name AS d_last_name, d.phone AS d_phone,
+    d.avatar_url AS d_avatar_url, d.rating AS d_rating, d.total_rides AS d_total_rides,
+    d.vehicle_make, d.vehicle_model, d.vehicle_color, d.license_plate,
+    d.permit_number AS d_permit_number, d.is_owner AS d_is_owner,
+    pm.id AS pm_id, pm.type AS pm_type, pm.label AS pm_label, pm.last4 AS pm_last4, pm.is_default AS pm_is_default,
+    u.email AS u_email, u.first_name AS u_first_name, u.last_name AS u_last_name, u.phone AS u_phone,
+    (SELECT COALESCE(json_agg(json_build_object(
+        'driverName', e.driver_name, 'vehicle', e.vehicle, 'licensePlate', e.license_plate, 'at', e.created_at
+      ) ORDER BY e.created_at), '[]'::json)
+     FROM ride_driver_events e WHERE e.ride_id = r.id) AS driver_events
+  FROM rides r
+  LEFT JOIN drivers d ON r.driver_id = d.id
+  LEFT JOIN payment_methods pm ON r.payment_method_id = pm.id
+  LEFT JOIN users u ON r.user_id = u.id`;
+
+export type RideRow = Record<string, any>;
+
+export async function loadRide(id: string): Promise<RideRow | null> {
+  const { rows } = await pool.query(`${RIDE_SELECT} WHERE r.id = $1`, [id]);
+  return rows[0] ?? null;
+}
+
+export const trackUrl = (token: string) => `${config.publicUrl}/track/${token}`;
+
+export const driverName = (row: RideRow) => `${row.d_first_name ?? ''} ${row.d_last_name ?? ''}`.trim();
+
+/** "Black Mercedes E-Class", or an empty string while the car is not filled in yet. */
+export const vehicleLabel = (row: { vehicle_color?: string; vehicle_make?: string; vehicle_model?: string }) =>
+  [row.vehicle_color, row.vehicle_make, row.vehicle_model].filter(Boolean).join(' ');
+
+const coord = (v: unknown) => (v === null || v === undefined ? 0 : parseFloat(v as string));
+
+function formatDriver(row: RideRow) {
+  if (!row.d_first_name) return undefined;
+  return {
+    id: row.driver_id,
+    firstName: row.d_first_name,
+    lastName: row.d_last_name,
+    phone: row.d_phone,
+    avatarUrl: row.d_avatar_url || undefined,
+    rating: parseFloat(row.d_rating),
+    totalRides: row.d_total_rides,
+    vehicleMake: row.vehicle_make,
+    vehicleModel: row.vehicle_model,
+    vehicleColor: row.vehicle_color,
+    licensePlate: row.license_plate,
+    permitNumber: row.d_permit_number || undefined,
+    isOwner: row.d_is_owner,
+  };
+}
+
+/** A ride as its customer sees it. */
+export function formatRide(row: RideRow) {
+  return {
+    id: row.id,
+    pickup: {
+      latitude: coord(row.pickup_lat),
+      longitude: coord(row.pickup_lng),
+      address: row.pickup_address,
+      name: row.pickup_name || undefined,
+    },
+    dropoff: {
+      latitude: coord(row.dropoff_lat),
+      longitude: coord(row.dropoff_lng),
+      address: row.dropoff_address,
+      name: row.dropoff_name || undefined,
+    },
+    vehicleType: row.vehicle_type,
+    status: row.status,
+    driver: formatDriver(row),
+    /** Every driver this ride has had, oldest first. More than one means the driver changed. */
+    driverHistory: row.driver_events ?? [],
+    fare: parseFloat(row.fare),
+    currency: row.currency,
+    distance: parseFloat(row.distance),
+    duration: row.duration,
+    fixedRoute: row.fixed_route || undefined,
+    note: row.note || undefined,
+    createdAt: row.created_at,
+    completedAt: row.completed_at || undefined,
+    rating: row.rating || undefined,
+    trackUrl: trackUrl(row.track_token),
+    paymentMethod: row.pm_id ? {
+      id: row.pm_id,
+      type: row.pm_type,
+      label: row.pm_label,
+      last4: row.pm_last4 || undefined,
+      isDefault: row.pm_is_default,
+    } : { id: 'cash', type: 'cash', label: 'Pay in the taxi', isDefault: true },
+  };
+}
+
+export function customerOf(row: RideRow) {
+  const accountName = `${row.u_first_name ?? ''} ${row.u_last_name ?? ''}`.trim();
+  return {
+    name: row.customer_name || accountName || row.u_email || 'Customer',
+    phone: row.customer_phone || row.u_phone || undefined,
+    email: row.customer_email || row.u_email || undefined,
+  };
+}
+
+/** A ride as the owner sees it: the customer view plus who booked and how. */
+export function formatOwnerRide(row: RideRow) {
+  return {
+    ...formatRide(row),
+    source: row.source as 'app' | 'phone',
+    customer: customerOf(row),
+    cancelReason: row.cancel_reason || undefined,
+  };
+}
+
+/** Count a finished ride for its driver and, when booked in the app, its customer. */
+export async function recordCompletion(driverId: string | null, userId: string | null) {
+  if (driverId) await pool.query('UPDATE drivers SET is_available = true, total_rides = total_rides + 1 WHERE id = $1', [driverId]);
+  if (userId) await pool.query('UPDATE users SET total_rides = total_rides + 1 WHERE id = $1', [userId]);
+}

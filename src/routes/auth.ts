@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express';
 import { pool } from '../db/pool';
 import { signToken } from '../utils/jwt';
 import { sendVerificationEmail } from '../utils/email';
-import { config } from '../config';
+import { config, isOwnerEmail } from '../config';
 import { requireAuth } from '../middleware/auth';
 import crypto from 'crypto';
 import { isEmail, isUuid } from '../utils/validate';
@@ -102,7 +102,7 @@ router.post('/verify', async (req: Request, res: Response) => {
     userRows = result.rows;
 
     await pool.query(
-      `INSERT INTO payment_methods (user_id, type, label, is_default) VALUES ($1, 'cash', 'Cash', true)`,
+      `INSERT INTO payment_methods (user_id, type, label, is_default) VALUES ($1, 'cash', 'Pay in the taxi', true)`,
       [userRows[0].id]
     );
   }
@@ -186,6 +186,7 @@ function formatUser(row: any) {
   return {
     id: row.id,
     email: row.email,
+    role: isOwnerEmail(row.email) ? 'owner' : 'customer',
     firstName: row.first_name,
     lastName: row.last_name,
     phone: row.phone || undefined,

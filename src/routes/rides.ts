@@ -3,31 +3,33 @@ import { pool } from '../db/pool';
 import { requireAuth } from '../middleware/auth';
 import { config } from '../config';
 import { isCoord, isText, isUuid } from '../utils/validate';
-import { calculateFare, haversineDistance, estimateDuration } from '../utils/fare';
+import { isVehicleType, quote } from '../utils/fare';
+import { RIDE_SELECT, formatRide, loadRide, recordCompletion, vehicleLabel } from '../utils/rideData';
+import { notifyOwnersOfCancellation, notifyOwnersOfRequest } from '../utils/notify';
 
 const router = Router();
-const VEHICLE_TYPES = ['standard', 'comfort', 'vip'];
 
 router.param('id', (_req, res, next, id) => {
   if (isUuid(id)) next();
   else res.status(404).json({ message: 'Ride not found' });
 });
 
-/** Demo mode only: move a ride along by its age, so the whole flow can be tried without a driver. */
+/** Demo mode only: move a simulated ride along by its age, so the flow can be tried without a driver. */
 async function advanceDemoRide(rideId: string, userId: string) {
   if (!config.demoRides) return;
   const { rows } = await pool.query(
     `UPDATE rides r SET status = s.next,
        completed_at = CASE WHEN s.next = 'completed' THEN NOW() ELSE NULL END
      FROM (
-       SELECT id, status AS prev, CASE
-         WHEN created_at < NOW() - INTERVAL '40 seconds' THEN 'completed'
-         WHEN created_at < NOW() - INTERVAL '20 seconds' THEN 'in_progress'
-         WHEN created_at < NOW() - INTERVAL '8 seconds' THEN 'driver_arriving'
+       SELECT r2.id, r2.status AS prev, CASE
+         WHEN r2.created_at < NOW() - INTERVAL '40 seconds' THEN 'completed'
+         WHEN r2.created_at < NOW() - INTERVAL '20 seconds' THEN 'in_progress'
+         WHEN r2.created_at < NOW() - INTERVAL '8 seconds' THEN 'driver_arriving'
          ELSE 'driver_assigned' END AS next
-       FROM rides WHERE id = $1 AND user_id = $2 AND driver_id IS NOT NULL
-         AND status IN ('driver_assigned', 'driver_arriving', 'in_progress')
-       FOR UPDATE
+       FROM rides r2 JOIN drivers d ON d.id = r2.driver_id AND d.is_demo
+       WHERE r2.id = $1 AND r2.user_id = $2
+         AND r2.status IN ('driver_assigned', 'driver_arriving', 'in_progress')
+       FOR UPDATE OF r2
      ) s WHERE r.id = s.id AND s.prev <> s.next
      RETURNING r.status, r.driver_id`,
     [rideId, userId]
@@ -35,21 +37,37 @@ async function advanceDemoRide(rideId: string, userId: string) {
   if (rows[0]?.status === 'completed') await recordCompletion(rows[0].driver_id, userId);
 }
 
-async function recordCompletion(driverId: string, userId: string) {
-  await pool.query('UPDATE drivers SET is_available = true, total_rides = total_rides + 1 WHERE id = $1', [driverId]);
-  await pool.query('UPDATE users SET total_rides = total_rides + 1 WHERE id = $1', [userId]);
-}
-
 /** Demo mode only: finish simulated trips nobody is watching any more, so their sample drivers are free again. */
 async function finishAbandonedDemoRides() {
   if (!config.demoRides) return;
   const { rows } = await pool.query(
-    `UPDATE rides SET status = 'completed', completed_at = NOW()
-     WHERE driver_id IS NOT NULL AND status IN ('driver_assigned', 'driver_arriving', 'in_progress')
-       AND created_at < NOW() - INTERVAL '40 seconds'
-     RETURNING driver_id, user_id`
+    `UPDATE rides r SET status = 'completed', completed_at = NOW()
+     FROM drivers d
+     WHERE d.id = r.driver_id AND d.is_demo
+       AND r.status IN ('driver_assigned', 'driver_arriving', 'in_progress')
+       AND r.created_at < NOW() - INTERVAL '40 seconds'
+     RETURNING r.driver_id, r.user_id`
   );
   for (const r of rows) await recordCompletion(r.driver_id, r.user_id);
+}
+
+/** Demo mode only: give the ride to a sample driver straight away. */
+async function assignDemoDriver(rideId: string) {
+  const { rows } = await pool.query(
+    `UPDATE drivers SET is_available = false
+     WHERE id = (
+       SELECT id FROM drivers WHERE is_demo AND is_available
+       ORDER BY random() LIMIT 1 FOR UPDATE SKIP LOCKED
+     )
+     RETURNING *`
+  );
+  const driver = rows[0];
+  if (!driver) return;
+  await pool.query(`UPDATE rides SET driver_id = $1, status = 'driver_assigned' WHERE id = $2`, [driver.id, rideId]);
+  await pool.query(
+    `INSERT INTO ride_driver_events (ride_id, driver_id, driver_name, vehicle, license_plate) VALUES ($1, $2, $3, $4, $5)`,
+    [rideId, driver.id, `${driver.first_name} ${driver.last_name}`.trim(), vehicleLabel(driver), driver.license_plate]
+  );
 }
 
 // POST /rides/estimate
@@ -59,29 +77,20 @@ router.post('/estimate', requireAuth, async (req: Request, res: Response) => {
     res.status(400).json({ message: 'pickup and dropoff with lat/lng are required' });
     return;
   }
-
-  const distance = haversineDistance(pickup.lat, pickup.lng, dropoff.lat, dropoff.lng);
-  const duration = estimateDuration(distance);
-
-  const fares: Record<string, number> = {
-    standard: Math.round(calculateFare(distance, duration, 'standard') * 100) / 100,
-    comfort: Math.round(calculateFare(distance, duration, 'comfort') * 100) / 100,
-    vip: Math.round(calculateFare(distance, duration, 'vip') * 100) / 100,
-  };
-
-  res.json({ distance: Math.round(distance * 100) / 100, duration, fares });
+  res.json(await quote(pickup, dropoff));
 });
 
-// POST /rides — create a new ride
+// POST /rides — ask for a ride
 router.post('/', requireAuth, async (req: Request, res: Response) => {
   const {
     pickupLat, pickupLng, pickupAddress,
     dropoffLat, dropoffLng, dropoffAddress,
-    vehicleType, paymentMethodId,
+    vehicleType, paymentMethodId, note,
   } = req.body;
 
   if (!isCoord(pickupLat, pickupLng) || !isCoord(dropoffLat, dropoffLng) ||
-      !isText(pickupAddress, 300) || !isText(dropoffAddress, 300) || !VEHICLE_TYPES.includes(vehicleType)) {
+      !isText(pickupAddress, 300) || !isText(dropoffAddress, 300) || !isVehicleType(vehicleType) ||
+      (note !== undefined && note !== '' && !isText(note, 500))) {
     res.status(400).json({ message: 'Missing or invalid ride details' });
     return;
   }
@@ -101,66 +110,47 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
     ? await pool.query('SELECT id FROM payment_methods WHERE id = $1 AND user_id = $2', [paymentMethodId, req.userId])
     : { rows: [] };
 
-  const distance = haversineDistance(pickupLat, pickupLng, dropoffLat, dropoffLng);
-  const duration = estimateDuration(distance);
-  const fare = Math.round(calculateFare(distance, duration, vehicleType) * 100) / 100;
+  const price = await quote({ lat: pickupLat, lng: pickupLng }, { lat: dropoffLat, lng: dropoffLng });
 
   const { rows } = await pool.query(
     `INSERT INTO rides (user_id, pickup_lat, pickup_lng, pickup_address,
-       dropoff_lat, dropoff_lng, dropoff_address, vehicle_type, fare, distance, duration, payment_method_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-     RETURNING *`,
-    [req.userId, pickupLat, pickupLng, pickupAddress,
-     dropoffLat, dropoffLng, dropoffAddress, vehicleType,
-     fare, Math.round(distance * 100) / 100, duration,
-     payment[0]?.id ?? null]
+       dropoff_lat, dropoff_lng, dropoff_address, vehicle_type, fare, distance, duration,
+       payment_method_id, note, fixed_route)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+     RETURNING id`,
+    [req.userId, pickupLat, pickupLng, pickupAddress.trim(),
+     dropoffLat, dropoffLng, dropoffAddress.trim(), vehicleType,
+     price.fares[vehicleType as keyof typeof price.fares], price.distance, price.duration,
+     payment[0]?.id ?? null, note?.trim() || null,
+     price.fixed[vehicleType as keyof typeof price.fixed] ? price.fixedRoute : null]
   );
 
-  // Auto-assign an available driver matching the vehicle type
-  const { rows: drivers } = await pool.query(
-    `UPDATE drivers SET is_available = false
-     WHERE id = (
-       SELECT id FROM drivers
-       WHERE is_available = true AND vehicle_type = $1
-       ORDER BY random() LIMIT 1 FOR UPDATE SKIP LOCKED
-     )
-     RETURNING *`,
-    [vehicleType]
-  );
+  if (config.demoRides) await assignDemoDriver(rows[0].id);
 
-  if (drivers.length) {
-    await pool.query(
-      `UPDATE rides SET driver_id = $1, status = 'driver_assigned' WHERE id = $2`,
-      [drivers[0].id, rows[0].id]
-    );
-    rows[0].driver_id = drivers[0].id;
-    rows[0].status = 'driver_assigned';
-  }
-
-  const ride = await getRideWithDetails(rows[0].id);
-  const { _userId, ...result } = ride as any;
-  res.status(201).json(result);
+  const ride = (await loadRide(rows[0].id))!;
+  // A real ride waits for the owner to choose the driver.
+  if (!config.demoRides) notifyOwnersOfRequest(ride);
+  res.status(201).json(formatRide(ride));
 });
 
 // GET /rides/:id
 router.get('/:id', requireAuth, async (req: Request, res: Response) => {
   await advanceDemoRide(req.params.id as string, req.userId!);
-  const ride = await getRideWithDetails(req.params.id as string);
-  if (!ride || (ride as any)._userId !== req.userId) {
+  const ride = await loadRide(req.params.id as string);
+  if (!ride || ride.user_id !== req.userId) {
     res.status(404).json({ message: 'Ride not found' });
     return;
   }
-  const { _userId, ...result } = ride as any;
-  res.json(result);
+  res.json(formatRide(ride));
 });
 
 // POST /rides/:id/cancel
 router.post('/:id/cancel', requireAuth, async (req: Request, res: Response) => {
   const reason = isText(req.body?.reason, 500) ? req.body.reason : null;
   const { rows } = await pool.query(
-    `UPDATE rides SET status = 'cancelled', cancel_reason = $1
+    `UPDATE rides SET status = 'cancelled', cancel_reason = COALESCE($1, 'Cancelled by the customer')
      WHERE id = $2 AND user_id = $3 AND status IN ('searching', 'driver_assigned', 'driver_arriving')
-     RETURNING *`,
+     RETURNING id, driver_id`,
     [reason, req.params.id, req.userId]
   );
 
@@ -173,8 +163,9 @@ router.post('/:id/cancel', requireAuth, async (req: Request, res: Response) => {
     await pool.query('UPDATE drivers SET is_available = true WHERE id = $1', [rows[0].driver_id]);
   }
 
-  const { _userId, ...result } = (await getRideWithDetails(rows[0].id)) as any;
-  res.json(result);
+  const ride = (await loadRide(rows[0].id))!;
+  if (!config.demoRides) notifyOwnersOfCancellation(ride);
+  res.json(formatRide(ride));
 });
 
 // POST /rides/:id/rate
@@ -213,99 +204,14 @@ router.post('/:id/rate', requireAuth, async (req: Request, res: Response) => {
 router.get('/', requireAuth, async (req: Request, res: Response) => {
   const page = Math.max(1, parseInt(req.query.page as string) || 1);
   const limit = 20;
-  const offset = (page - 1) * limit;
 
-  const { rows: countRows } = await pool.query(
-    'SELECT COUNT(*) FROM rides WHERE user_id = $1',
-    [req.userId]
-  );
-  const total = parseInt(countRows[0].count);
-
+  const { rows: countRows } = await pool.query('SELECT COUNT(*)::int AS n FROM rides WHERE user_id = $1', [req.userId]);
   const { rows } = await pool.query(
-    `SELECT r.*, d.first_name as d_first_name, d.last_name as d_last_name, d.phone as d_phone,
-       d.avatar_url as d_avatar_url, d.rating as d_rating, d.total_rides as d_total_rides,
-       d.vehicle_make, d.vehicle_model, d.vehicle_color, d.license_plate,
-       pm.id as pm_id, pm.type as pm_type, pm.label as pm_label, pm.last4 as pm_last4, pm.is_default as pm_is_default
-     FROM rides r
-     LEFT JOIN drivers d ON r.driver_id = d.id
-     LEFT JOIN payment_methods pm ON r.payment_method_id = pm.id
-     WHERE r.user_id = $1
-     ORDER BY r.created_at DESC
-     LIMIT $2 OFFSET $3`,
-    [req.userId, limit, offset]
+    `${RIDE_SELECT} WHERE r.user_id = $1 ORDER BY r.created_at DESC LIMIT $2 OFFSET $3`,
+    [req.userId, limit, (page - 1) * limit]
   );
 
-  res.json({
-    rides: rows.map(formatRide),
-    total,
-    page,
-  });
+  res.json({ rides: rows.map(formatRide), total: countRows[0].n, page });
 });
-
-async function getRideWithDetails(rideId: string) {
-  const { rows } = await pool.query(
-    `SELECT r.*, r.user_id as _user_id,
-       d.first_name as d_first_name, d.last_name as d_last_name, d.phone as d_phone,
-       d.avatar_url as d_avatar_url, d.rating as d_rating, d.total_rides as d_total_rides,
-       d.vehicle_make, d.vehicle_model, d.vehicle_color, d.license_plate,
-       pm.id as pm_id, pm.type as pm_type, pm.label as pm_label, pm.last4 as pm_last4, pm.is_default as pm_is_default
-     FROM rides r
-     LEFT JOIN drivers d ON r.driver_id = d.id
-     LEFT JOIN payment_methods pm ON r.payment_method_id = pm.id
-     WHERE r.id = $1`,
-    [rideId]
-  );
-  if (!rows.length) return null;
-  const ride = formatRide(rows[0]);
-  (ride as any)._userId = rows[0]._user_id;
-  return ride;
-}
-
-function formatRide(row: any) {
-  return {
-    id: row.id,
-    pickup: {
-      latitude: parseFloat(row.pickup_lat),
-      longitude: parseFloat(row.pickup_lng),
-      address: row.pickup_address,
-      name: row.pickup_name || undefined,
-    },
-    dropoff: {
-      latitude: parseFloat(row.dropoff_lat),
-      longitude: parseFloat(row.dropoff_lng),
-      address: row.dropoff_address,
-      name: row.dropoff_name || undefined,
-    },
-    vehicleType: row.vehicle_type,
-    status: row.status,
-    driver: row.d_first_name ? {
-      id: row.driver_id,
-      firstName: row.d_first_name,
-      lastName: row.d_last_name,
-      phone: row.d_phone,
-      avatarUrl: row.d_avatar_url || undefined,
-      rating: parseFloat(row.d_rating),
-      totalRides: row.d_total_rides,
-      vehicleMake: row.vehicle_make,
-      vehicleModel: row.vehicle_model,
-      vehicleColor: row.vehicle_color,
-      licensePlate: row.license_plate,
-    } : undefined,
-    fare: parseFloat(row.fare),
-    currency: row.currency,
-    distance: parseFloat(row.distance),
-    duration: row.duration,
-    createdAt: row.created_at,
-    completedAt: row.completed_at || undefined,
-    rating: row.rating || undefined,
-    paymentMethod: row.pm_id ? {
-      id: row.pm_id,
-      type: row.pm_type,
-      label: row.pm_label,
-      last4: row.pm_last4 || undefined,
-      isDefault: row.pm_is_default,
-    } : { id: 'cash', type: 'cash', label: 'Cash', isDefault: true },
-  };
-}
 
 export default router;
