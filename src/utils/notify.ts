@@ -1,7 +1,7 @@
 import { company, config } from '../config';
 import { emailLayout, esc, sendMail } from './email';
 import { VEHICLE_CLASSES, type VehicleType } from './fare';
-import { customerOf, driverName, trackUrl, vehicleLabel, type RideRow } from './rideData';
+import { customerOf, driverName, pickupTime, rideReference, trackUrl, vehicleLabel, type RideRow } from './rideData';
 
 /** A notification must never break the booking it belongs to. */
 const deliver = (what: string, send: Promise<unknown>) =>
@@ -15,6 +15,7 @@ const vehicleName = (type: string) => VEHICLE_CLASSES[type as VehicleType]?.name
 
 function rideLines(ride: RideRow): [string, unknown][] {
   return [
+    ['Pickup time', pickupTime(ride.pickup_at)],
     ['From', ride.pickup_address],
     ['To', ride.dropoff_address],
     ['Vehicle', vehicleName(ride.vehicle_type)],
@@ -23,19 +24,22 @@ function rideLines(ride: RideRow): [string, unknown][] {
   ];
 }
 
-/** Tell the owners that a customer asked for a ride in the app. */
+/** Tell the owners that a customer asked for a ride, in the app or on the website. */
 export function notifyOwnersOfRequest(ride: RideRow) {
   if (!config.ownerEmails.length) return;
   const customer = customerOf(ride);
+  const web = ride.source === 'web';
   const lines: [string, unknown][] = [
     ['Customer', customer.name], ['Phone', customer.phone], ['Email', customer.email], ...rideLines(ride),
+    ['Reference', web ? rideReference(ride.id) : ''],
   ];
+  const where = web ? 'on brugride.be' : 'in the BrugRide app';
   return deliver('New ride email', sendMail({
     to: config.ownerEmails,
-    subject: `New ride request: ${ride.pickup_address} → ${ride.dropoff_address}`,
-    text: `A customer asked for a ride in the BrugRide app.\n\n${lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n')}\n\nOpen BrugRide and choose the driver: ${config.publicUrl}`,
+    subject: `${web ? 'New website booking' : 'New ride request'}: ${ride.pickup_address} → ${ride.dropoff_address}`,
+    text: `A customer asked for a ride ${where}.\n\n${lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n')}\n\nOpen BrugRide and choose the driver: ${config.publicUrl}`,
     html: emailLayout(`
-      <p style="margin: 0 0 16px;"><b>A customer asked for a ride.</b> Choose the driver in the app, so the customer sees who is coming.</p>
+      <p style="margin: 0 0 16px;"><b>A customer asked for a ride ${where}.</b> Choose the driver in the app, so the customer sees who is coming.</p>
       <table style="border-collapse: collapse; font-size: 15px;">${lines.map(([k, v]) => row(k, v)).join('')}</table>
       <p style="margin: 24px 0 0;"><a href="${esc(config.publicUrl)}" style="background: #f59e0b; color: #000; font-weight: 700; padding: 12px 20px; border-radius: 10px; text-decoration: none;">Open BrugRide</a></p>`),
   }));
@@ -81,4 +85,49 @@ export function notifyCustomerOfDriver(ride: RideRow, previousDriver?: string) {
       <p style="margin: 0;"><a href="${esc(link)}" style="background: #f59e0b; color: #000; font-weight: 700; padding: 12px 20px; border-radius: 10px; text-decoration: none;">Follow your ride</a></p>
       <p style="margin: 16px 0 0;">Questions? Call BrugRide: <a href="tel:${company.phone}">${company.phoneDisplay}</a></p>`),
   }));
+}
+
+/** Tell a customer who booked on the website that the request arrived, with the page to follow it. */
+export function notifyCustomerOfBooking(ride: RideRow) {
+  const { email, name } = customerOf(ride);
+  if (!email) return;
+  const link = trackUrl(ride.track_token);
+  // The trip only. The free-text note stays out, so this email cannot be used to send
+  // someone else's words to an address that never asked for them.
+  const lines: [string, unknown][] = [
+    ['Reference', rideReference(ride.id)], ...rideLines(ride).filter(([label]) => label !== 'Note'),
+  ];
+  return deliver('Booking received email', sendMail({
+    to: email,
+    subject: `BrugRide received your booking request (${rideReference(ride.id)})`,
+    text: `Hello ${name},\n\nBrugRide received your booking request.\n\n${lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n')}\n\nYour driver's name, car and number plate appear on this page as soon as BrugRide confirms them:\n${link}\n\nNeed to change something? Call BrugRide: ${company.phoneDisplay}`,
+    html: emailLayout(`
+      <p style="margin: 0 0 16px;">Hello ${esc(name)},<br><b>BrugRide received your booking request.</b></p>
+      <table style="border-collapse: collapse; font-size: 15px;">${lines.map(([k, v]) => row(k, v)).join('')}</table>
+      <p style="margin: 16px 0;">Your driver's name, car and number plate appear on your booking page as soon as BrugRide confirms them.</p>
+      <p style="margin: 0;"><a href="${esc(link)}" style="background: #f59e0b; color: #000; font-weight: 700; padding: 12px 20px; border-radius: 10px; text-decoration: none;">Follow your booking</a></p>
+      <p style="margin: 16px 0 0;">Need to change something? Call BrugRide: <a href="tel:${company.phone}">${company.phoneDisplay}</a></p>`),
+  }));
+}
+
+export type WebsiteMessage = { name: string; email: string; phone?: string; subject?: string; message: string };
+
+/**
+ * Passes a message from the website's contact form to the owners. Unlike the notifications
+ * above this one throws when it fails, because the visitor must be told to call instead.
+ */
+export function sendWebsiteMessage(msg: WebsiteMessage) {
+  const subject = msg.subject?.trim() || 'Question';
+  const lines: [string, unknown][] = [['Name', msg.name], ['Email', msg.email], ['Phone', msg.phone], ['Subject', subject]];
+  return sendMail({
+    to: config.ownerEmails,
+    replyTo: msg.email,
+    subject: `Website message: ${subject}`,
+    text: `${lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n')}\n\n${msg.message}\n\nReply to this email to answer ${msg.name}.`,
+    html: emailLayout(`
+      <p style="margin: 0 0 16px;"><b>Someone wrote to BrugRide on the website.</b></p>
+      <table style="border-collapse: collapse; font-size: 15px;">${lines.map(([k, v]) => row(k, v)).join('')}</table>
+      <p style="margin: 16px 0; padding: 12px; background: #f5f5f5; border-radius: 10px; white-space: pre-wrap;">${esc(msg.message)}</p>
+      <p style="margin: 0; color: #737373;">Reply to this email to answer ${esc(msg.name)}.</p>`),
+  });
 }

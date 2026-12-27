@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express';
 import { pool } from '../db/pool';
 import { requireAuth, requireOwner } from '../middleware/auth';
 import { config } from '../config';
-import { isCoord, isEmail, isText, isUuid } from '../utils/validate';
+import { isCoord, isEmail, isPhone, isText, isUuid } from '../utils/validate';
 import { isVehicleType, quote } from '../utils/fare';
 import { RIDE_SELECT, formatOwnerRide, loadRide, recordCompletion, vehicleLabel } from '../utils/rideData';
 import { notifyCustomerOfDriver } from '../utils/notify';
@@ -21,7 +21,6 @@ router.param('id', (_req, res, next, id) => {
 
 const ACTIVE = ['driver_assigned', 'driver_arriving', 'in_progress'];
 const OPEN = ['searching', ...ACTIVE];
-const PHONE = /^[+0-9 ()./-]{6,50}$/;
 
 // ---------------------------------------------------------------- drivers
 
@@ -78,7 +77,7 @@ function readDriver(body: any, partial: boolean): DriverInput {
     values.last_name = rest.join(' ');
   }
   if (body.phone !== undefined || !partial) {
-    if (typeof body.phone !== 'string' || !PHONE.test(body.phone.trim())) {
+    if (!isPhone(body.phone)) {
       return { error: "Enter the driver's phone number." };
     }
     values.phone = body.phone.trim();
@@ -322,7 +321,7 @@ router.post('/rides', async (req: Request, res: Response) => {
   const email = typeof b.customerEmail === 'string' ? b.customerEmail.trim().toLowerCase() : '';
   const problem =
     !isText(b.customerName, 200) ? "Enter the customer's name."
-    : typeof b.customerPhone !== 'string' || !PHONE.test(b.customerPhone.trim()) ? "Enter the customer's phone number."
+    : !isPhone(b.customerPhone) ? "Enter the customer's phone number."
     : email && !isEmail(email) ? "The customer's email address doesn't look right."
     : !isText(b.pickupAddress, 300) ? 'Enter where the customer is picked up.'
     : !isText(b.dropoffAddress, 300) ? 'Enter where the customer is going.'

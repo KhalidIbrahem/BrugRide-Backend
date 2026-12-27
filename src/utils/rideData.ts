@@ -28,6 +28,17 @@ export async function loadRide(id: string): Promise<RideRow | null> {
 
 export const trackUrl = (token: string) => `${config.publicUrl}/track/${token}`;
 
+/** Short code the customer and the owner can both quote, for example on the phone. */
+export const rideReference = (id: string) => `BRUG-${id.replace(/-/g, '').slice(0, 6).toUpperCase()}`;
+
+/** "Mon 28 Dec, 14:30" in Bruges time, or an empty string when no pickup time was given. */
+export const pickupTime = (at: unknown) => (at
+  ? new Intl.DateTimeFormat('en-GB', {
+    weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+    hourCycle: 'h23', timeZone: 'Europe/Brussels',
+  }).format(new Date(at as string)).replace(/,/g, '').replace(/ (\d{2}:\d{2})$/, ', $1')
+  : '');
+
 export const driverName = (row: RideRow) => `${row.d_first_name ?? ''} ${row.d_last_name ?? ''}`.trim();
 
 /** "Black Mercedes E-Class", or an empty string while the car is not filled in yet. */
@@ -82,6 +93,8 @@ export function formatRide(row: RideRow) {
     duration: row.duration,
     fixedRoute: row.fixed_route || undefined,
     note: row.note || undefined,
+    /** When the customer wants to be picked up; absent means as soon as possible. */
+    pickupAt: row.pickup_at || undefined,
     createdAt: row.created_at,
     completedAt: row.completed_at || undefined,
     rating: row.rating || undefined,
@@ -109,7 +122,8 @@ export function customerOf(row: RideRow) {
 export function formatOwnerRide(row: RideRow) {
   return {
     ...formatRide(row),
-    source: row.source as 'app' | 'phone',
+    source: row.source as 'app' | 'phone' | 'web',
+    reference: rideReference(row.id),
     customer: customerOf(row),
     cancelReason: row.cancel_reason || undefined,
   };

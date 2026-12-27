@@ -3,7 +3,7 @@ import { pool } from './db/pool';
 import { company } from './config';
 import { esc } from './utils/email';
 import { VEHICLE_CLASSES, type VehicleType } from './utils/fare';
-import { RIDE_SELECT, driverName, vehicleLabel, type RideRow } from './utils/rideData';
+import { RIDE_SELECT, driverName, pickupTime, vehicleLabel, type RideRow } from './utils/rideData';
 import { isUuid } from './utils/validate';
 
 const HEADLINES: Record<string, string> = {
@@ -89,6 +89,7 @@ function rideView(ride: RideRow): string {
     ${changed}
     ${ended ? '' : driver}
     <div class="card">
+      ${ride.pickup_at ? `<p class="label">Pickup time</p><p>${esc(pickupTime(ride.pickup_at))}</p>` : ''}
       <p class="label">From</p><p>${esc(ride.pickup_address)}</p>
       <p class="label">To</p><p>${esc(ride.dropoff_address)}</p>
       <p class="label">Vehicle</p><p>${esc(VEHICLE_CLASSES[ride.vehicle_type as VehicleType]?.name ?? ride.vehicle_type)}</p>

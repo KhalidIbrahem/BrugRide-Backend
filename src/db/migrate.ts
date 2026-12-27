@@ -187,6 +187,8 @@ ALTER TABLE rides ADD COLUMN IF NOT EXISTS customer_phone VARCHAR(50);
 ALTER TABLE rides ADD COLUMN IF NOT EXISTS customer_email VARCHAR(255);
 ALTER TABLE rides ADD COLUMN IF NOT EXISTS note TEXT;
 ALTER TABLE rides ADD COLUMN IF NOT EXISTS fixed_route VARCHAR(100);
+-- When the customer wants to be picked up. Empty for "as soon as possible".
+ALTER TABLE rides ADD COLUMN IF NOT EXISTS pickup_at TIMESTAMPTZ;
 -- Secret address of the public "who is driving me" page
 ALTER TABLE rides ADD COLUMN IF NOT EXISTS track_token UUID NOT NULL DEFAULT gen_random_uuid();
 CREATE UNIQUE INDEX IF NOT EXISTS idx_rides_track ON rides(track_token);

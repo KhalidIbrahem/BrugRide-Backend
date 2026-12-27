@@ -8,6 +8,9 @@ export const isText = (v: unknown, max: number): v is string =>
 export const isEmail = (v: unknown): v is string =>
   typeof v === 'string' && v.length <= 254 && /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/.test(v);
 
+export const isPhone = (v: unknown): v is string =>
+  typeof v === 'string' && /^[+0-9 ()./-]{6,50}$/.test(v.trim());
+
 export const isCoord = (lat: unknown, lng: unknown): boolean =>
   typeof lat === 'number' && typeof lng === 'number' &&
   Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;

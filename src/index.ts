@@ -12,6 +12,7 @@ import placesRoutes from './routes/places';
 import safetyRoutes from './routes/safety';
 import geoRoutes from './routes/geo';
 import ownerRoutes from './routes/owner';
+import websiteRoutes from './routes/website';
 import { publishedRates } from './utils/fare';
 import { trackPage } from './track';
 import { webApp } from './web';
@@ -37,6 +38,12 @@ const limit = (windowMs: number, max: number, message: string) =>
 // Per address; auth.ts also limits per email, so a shared hotel Wi-Fi is not locked out
 app.use('/v1/auth/code', limit(15 * 60_000, 20, 'Too many verification requests. Try again in 15 minutes.'));
 app.use('/v1/auth/verify', limit(15 * 60_000, 50, 'Too many attempts. Try again in 15 minutes.'));
+// The website's booking and contact forms need no sign-in, so they get a tight limit of their own
+// Only accepted bookings and messages count, so a visitor who mistypes a field is not locked out
+app.use('/v1/web', rateLimit({
+  windowMs: 15 * 60_000, limit: 8, skipFailedRequests: true, standardHeaders: true, legacyHeaders: false,
+  message: { message: `Too many requests from this connection. Please call ${company.phoneDisplay}.` },
+}));
 app.use('/v1', limit(60_000, 200, 'Too many requests. Please slow down.'));
 app.use('/track', limit(60_000, 60, 'Too many requests. Please slow down.'));
 
@@ -63,6 +70,7 @@ app.use('/v1/places', placesRoutes);
 app.use('/v1/safety', safetyRoutes);
 app.use('/v1/geo', geoRoutes);
 app.use('/v1/owner', ownerRoutes);
+app.use('/v1/web', websiteRoutes);
 app.use('/v1', (_req, res) => {
   res.status(404).json({ message: 'Not found' });
 });

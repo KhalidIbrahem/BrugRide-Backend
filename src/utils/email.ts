@@ -19,7 +19,7 @@ export const esc = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]!
 ));
 
-type Mail = { to: string | string[]; subject: string; text: string; html: string };
+type Mail = { to: string | string[]; subject: string; text: string; html: string; replyTo?: string };
 
 /** Returns how the message went out: by email, or (development only) to the server console. */
 export async function sendMail(mail: Mail): Promise<'email' | 'console'> {
@@ -31,6 +31,7 @@ export async function sendMail(mail: Mail): Promise<'email' | 'console'> {
   await transporter.sendMail({
     from: { name: company.name, address: config.smtp.from },
     to: mail.to,
+    replyTo: mail.replyTo,
     subject: mail.subject.replace(/[\r\n]+/g, ' ').slice(0, 200),
     text: mail.text,
     html: mail.html,
