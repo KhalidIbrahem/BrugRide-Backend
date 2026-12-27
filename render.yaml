@@ -56,6 +56,8 @@ services:
 databases:
   - name: brugride-db
     plan: 0.1c-256mb
+    # Storage is billed per GB and can be raised later but never lowered.
+    diskSizeGB: 1
     region: frankfurt
     databaseName: brugride
     user: brugride
