@@ -28,7 +28,7 @@ export async function sendMail(mail: Mail): Promise<'email' | 'console'> {
     console.log(`[DEV] Email to ${[mail.to].flat().join(', ')}: ${mail.subject}\n${mail.text}\n`);
     return 'console';
   }
-  await transporter.sendMail({
+  const info = await transporter.sendMail({
     from: { name: company.name, address: config.smtp.from },
     to: mail.to,
     replyTo: mail.replyTo,
@@ -36,7 +36,26 @@ export async function sendMail(mail: Mail): Promise<'email' | 'console'> {
     text: mail.text,
     html: mail.html,
   });
+  if (info.rejected?.length) {
+    console.error('SMTP rejected recipient(s):', { rejected: info.rejected, response: info.response, subject: mail.subject });
+  }
   return 'email';
+}
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Retries background notification emails on transient SMTP errors (timeouts, brief relay hiccups). */
+export async function sendMailWithRetry(mail: Mail, delaysMs = [0, 2_000, 6_000]): Promise<'email' | 'console'> {
+  let lastErr: unknown;
+  for (let i = 0; i < delaysMs.length; i++) {
+    if (delaysMs[i] > 0) await wait(delaysMs[i]);
+    try {
+      return await sendMail(mail);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
 }
 
 /** The frame every BrugRide email shares. `body` must already be safe HTML. */

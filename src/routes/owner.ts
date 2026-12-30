@@ -4,8 +4,8 @@ import { requireAuth, requireOwner } from '../middleware/auth';
 import { config } from '../config';
 import { isCoord, isEmail, isPhone, isText, isUuid } from '../utils/validate';
 import { isVehicleType, quote } from '../utils/fare';
-import { RIDE_SELECT, formatOwnerRide, loadRide, recordCompletion, vehicleLabel } from '../utils/rideData';
-import { notifyCustomerOfDriver } from '../utils/notify';
+import { RIDE_SELECT, expireStaleSearchingRides, formatOwnerRide, loadRide, recordCompletion, vehicleLabel } from '../utils/rideData';
+import { notifyCustomerOfArrival, notifyCustomerOfCancellation, notifyCustomerOfDriver } from '../utils/notify';
 
 /**
  * The owner's side of BrugRide: register drivers at any moment, take bookings by phone,
@@ -192,14 +192,46 @@ router.delete('/drivers/:id', async (req: Request, res: Response) => {
 
 // ------------------------------------------------------------------ rides
 
+// GET /owner/summary — fast lightweight count for global Dispatch badge and chime alerts
+router.get('/summary', async (_req: Request, res: Response) => {
+  await expireStaleSearchingRides();
+  const { rows } = await pool.query(
+    `SELECT
+       COUNT(*) FILTER (WHERE r.status = 'searching')::int AS waiting_count,
+       COUNT(*) FILTER (WHERE r.status = ANY($1))::int AS active_count,
+       MAX(r.created_at) FILTER (WHERE r.status = 'searching') AS latest_waiting_at
+     FROM rides r
+     LEFT JOIN drivers d ON r.driver_id = d.id
+     WHERE r.status = ANY($2) AND (d.is_demo IS NOT TRUE OR $3::boolean)`,
+    [ACTIVE, OPEN, config.demoRides]
+  );
+  res.json({
+    waitingCount: rows[0]?.waiting_count ?? 0,
+    activeCount: rows[0]?.active_count ?? 0,
+    latestWaitingAt: rows[0]?.latest_waiting_at ?? null,
+  });
+});
+
 // GET /owner/rides?scope=open|recent
 router.get('/rides', async (req: Request, res: Response) => {
+  await expireStaleSearchingRides();
   const recent = req.query.scope === 'recent';
+  // For open rides: urgent "now" requests appear at the very top (newest first), followed by
+  // future scheduled website bookings (soonest pickup first), then rides already under way.
+  const orderBy = recent
+    ? 'COALESCE(r.completed_at, r.created_at) DESC'
+    : `CASE
+         WHEN r.status = 'searching' AND (r.pickup_at IS NULL OR r.pickup_at <= NOW() + INTERVAL '2 hours') THEN 0
+         WHEN r.status = 'searching' THEN 1
+         ELSE 2
+       END ASC,
+       CASE WHEN r.status = 'searching' AND r.pickup_at > NOW() + INTERVAL '2 hours' THEN r.pickup_at END ASC NULLS LAST,
+       r.created_at DESC`;
   const { rows } = await pool.query(
     `${RIDE_SELECT}
      WHERE r.status = ANY($1) AND (d.is_demo IS NOT TRUE OR $2::boolean)
-     ORDER BY ${recent ? 'COALESCE(r.completed_at, r.created_at) DESC' : "(r.status = 'searching') DESC, r.created_at"}
-     LIMIT 50`,
+     ORDER BY ${orderBy}
+     LIMIT ${recent ? 50 : 100}`,
     [recent ? ['completed', 'cancelled'] : OPEN, config.demoRides]
   );
   res.json({ rides: rows.map(formatOwnerRide) });
@@ -312,7 +344,13 @@ router.post('/rides/:id/status', async (req: Request, res: Response) => {
     return;
   }
   if (status === 'completed') await recordCompletion(rows[0].driver_id, rows[0].user_id);
-  res.json(formatOwnerRide((await loadRide(req.params.id as string))!));
+  if (status === 'cancelled' && rows[0].driver_id) {
+    await pool.query('UPDATE drivers SET is_available = true WHERE id = $1', [rows[0].driver_id]);
+  }
+  const updated = (await loadRide(req.params.id as string))!;
+  if (status === 'driver_arriving') notifyCustomerOfArrival(updated);
+  if (status === 'cancelled') notifyCustomerOfCancellation(updated);
+  res.json(formatOwnerRide(updated));
 });
 
 // POST /owner/rides — a booking taken by phone

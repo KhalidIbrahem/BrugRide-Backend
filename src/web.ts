@@ -29,6 +29,9 @@ export function webApp(): Router {
       // Expo puts a content hash in these names, so they can be cached for good
       const hashed = file.includes(`${path.sep}_expo${path.sep}static${path.sep}`);
       res.setHeader('Cache-Control', hashed ? 'public, max-age=31536000, immutable' : 'no-cache');
+      if (path.basename(file) === 'sw.js') {
+        res.setHeader('Service-Worker-Allowed', '/');
+      }
     },
   }));
 

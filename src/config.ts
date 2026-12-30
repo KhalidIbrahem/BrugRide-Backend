@@ -67,6 +67,23 @@ export const config = {
     length: 6,
     maxAttempts: 5,
   },
+
+  /** Optional Web Push VAPID keys; when omitted, a pair is generated once and saved in PostgreSQL. */
+  push: {
+    vapidPublicKey: (process.env.VAPID_PUBLIC_KEY || '').trim(),
+    vapidPrivateKey: (process.env.VAPID_PRIVATE_KEY || '').trim(),
+    vapidSubject: (process.env.VAPID_SUBJECT || 'mailto:info@brugride.be').trim(),
+  },
+
+  /** Optional instant Telegram alerts to the owner/drivers alongside email & Web Push. */
+  telegram: {
+    botToken: (process.env.TELEGRAM_BOT_TOKEN || '').trim(),
+    chatIds: (process.env.TELEGRAM_CHAT_ID || '')
+      .split(',').map((s) => s.trim()).filter(Boolean),
+  },
+
+  /** Unassigned ASAP app rides older than this are auto-expired so they don't clog Dispatch or lock out riders. */
+  rideSearchExpiryMinutes: Math.max(15, parseInt(process.env.RIDE_SEARCH_EXPIRY_MINUTES || '120', 10) || 120),
 };
 
 /** Contact details as published on brugride.be. */

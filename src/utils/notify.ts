@@ -1,11 +1,18 @@
 import { company, config } from '../config';
-import { emailLayout, esc, sendMail } from './email';
+import { emailLayout, esc, sendMail, sendMailWithRetry } from './email';
 import { VEHICLE_CLASSES, type VehicleType } from './fare';
+import { sendPushToOwners, sendPushToUser } from './push';
 import { customerOf, driverName, pickupTime, rideReference, trackUrl, vehicleLabel, type RideRow } from './rideData';
 
-/** A notification must never break the booking it belongs to. */
+/** A notification must never break the booking it belongs to, but failures are logged with full diagnostics. */
 const deliver = (what: string, send: Promise<unknown>) =>
-  send.catch((err) => console.error(`${what} could not be sent:`, (err as Error).message));
+  send.catch((err: any) => console.error(`${what} could not be sent:`, {
+    message: err?.message,
+    code: err?.code,
+    responseCode: err?.responseCode,
+    command: err?.command,
+    response: err?.response,
+  }));
 
 const row = (label: string, value: unknown) => (value
   ? `<tr><td style="padding: 4px 12px 4px 0; color: #737373; vertical-align: top;">${esc(label)}</td><td style="padding: 4px 0;">${esc(value)}</td></tr>`
@@ -24,20 +31,67 @@ function rideLines(ride: RideRow): [string, unknown][] {
   ];
 }
 
-/** Tell the owners that a customer asked for a ride, in the app or on the website. */
+/** Optional instant Telegram alert to the owner/drivers when TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID are set. */
+async function sendTelegramToOwners(text: string): Promise<void> {
+  if (!config.telegram.botToken || !config.telegram.chatIds.length) return;
+  const endpoint = `https://api.telegram.org/bot${config.telegram.botToken}/sendMessage`;
+  await Promise.allSettled(
+    config.telegram.chatIds.map(async (chatId) => {
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!res.ok) {
+          const body = await res.text().catch(() => '');
+          console.error('Telegram alert failed:', { chatId, status: res.status, body: body.slice(0, 200) });
+        }
+      } catch (err: any) {
+        // Log only error name/code — never log the endpoint URL containing the bot token
+        console.error('Telegram alert request error:', { chatId, name: err?.name, code: err?.code });
+      }
+    })
+  );
+}
+
+/** Tell the owners that a customer asked for a ride — via Web Push, optional Telegram, and Email. */
 export function notifyOwnersOfRequest(ride: RideRow) {
-  if (!config.ownerEmails.length) return;
   const customer = customerOf(ride);
   const web = ride.source === 'web';
+  const fare = Number(ride.fare);
+  const priceText = fare > 0 ? ` (€${fare.toFixed(0)})` : '';
+  const when = pickupTime(ride.pickup_at);
+
+  // 1. Instant Web Push alert to all subscribed owner phones/browsers
+  deliver('New ride push', sendPushToOwners({
+    title: web ? 'New website booking!' : 'New taxi request!',
+    body: `${customer.name}: ${ride.pickup_address} → ${ride.dropoff_address}${priceText}${when ? ` · ${when}` : ' · NOW'}`,
+    url: '/',
+    tag: `ride-request-${ride.id}`,
+    rideId: ride.id,
+    requireInteraction: true,
+  }));
+
+  // 2. Instant Telegram alert (when configured)
   const lines: [string, unknown][] = [
     ['Customer', customer.name], ['Phone', customer.phone], ['Email', customer.email], ...rideLines(ride),
-    ['Reference', web ? rideReference(ride.id) : ''],
+    ['Reference', rideReference(ride.id)],
   ];
   const where = web ? 'on brugride.be' : 'in the BrugRide app';
-  return deliver('New ride email', sendMail({
+  const plainSummary = lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n');
+
+  deliver('New ride Telegram', sendTelegramToOwners(
+    `🚕 ${web ? 'NEW WEBSITE BOOKING' : 'NEW APP RIDE REQUEST'}\n\n${plainSummary}\n\nOpen Dispatch: ${config.publicUrl}`
+  ));
+
+  // 3. Email notification with retry
+  if (!config.ownerEmails.length) return;
+  return deliver('New ride email', sendMailWithRetry({
     to: config.ownerEmails,
     subject: `${web ? 'New website booking' : 'New ride request'}: ${ride.pickup_address} → ${ride.dropoff_address}`,
-    text: `A customer asked for a ride ${where}.\n\n${lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n')}\n\nOpen BrugRide and choose the driver: ${config.publicUrl}`,
+    text: `A customer asked for a ride ${where}.\n\n${plainSummary}\n\nOpen BrugRide and choose the driver: ${config.publicUrl}`,
     html: emailLayout(`
       <p style="margin: 0 0 16px;"><b>A customer asked for a ride ${where}.</b> Choose the driver in the app, so the customer sees who is coming.</p>
       <table style="border-collapse: collapse; font-size: 15px;">${lines.map(([k, v]) => row(k, v)).join('')}</table>
@@ -46,10 +100,23 @@ export function notifyOwnersOfRequest(ride: RideRow) {
 }
 
 export function notifyOwnersOfCancellation(ride: RideRow) {
-  if (!config.ownerEmails.length) return;
   const customer = customerOf(ride);
   const driver = driverName(ride);
-  return deliver('Cancellation email', sendMail({
+
+  deliver('Cancellation push', sendPushToOwners({
+    title: 'Ride cancelled by customer',
+    body: `${customer.name} cancelled ${ride.pickup_address} → ${ride.dropoff_address}${driver ? ` (Driver: ${driver})` : ''}`,
+    url: '/',
+    tag: `ride-cancel-${ride.id}`,
+    rideId: ride.id,
+  }));
+
+  deliver('Cancellation Telegram', sendTelegramToOwners(
+    `❌ RIDE CANCELLED BY CUSTOMER\nCustomer: ${customer.name}\nFrom: ${ride.pickup_address}\nTo: ${ride.dropoff_address}${driver ? `\nPlanned driver: ${driver}` : ''}`
+  ));
+
+  if (!config.ownerEmails.length) return;
+  return deliver('Cancellation email', sendMailWithRetry({
     to: config.ownerEmails,
     subject: `Ride cancelled by the customer: ${ride.pickup_address}`,
     text: `${customer.name} cancelled the ride from ${ride.pickup_address} to ${ride.dropoff_address}.${driver ? `\nDriver who was planned: ${driver}. Please let them know.` : ''}`,
@@ -60,13 +127,26 @@ export function notifyOwnersOfCancellation(ride: RideRow) {
   }));
 }
 
-/** Tell the customer who is driving them, and again whenever that changes. */
+/** Tell the customer who is driving them (Web Push + Email), and again whenever that changes. */
 export function notifyCustomerOfDriver(ride: RideRow, previousDriver?: string) {
   const { email } = customerOf(ride);
   const driver = driverName(ride);
-  if (!email || !driver) return;
+  if (!driver) return;
   const car = vehicleLabel(ride);
   const link = trackUrl(ride.track_token);
+
+  if (ride.user_id) {
+    deliver('Customer driver push', sendPushToUser(ride.user_id, {
+      title: previousDriver ? 'Your BrugRide driver changed' : 'Your BrugRide driver is confirmed!',
+      body: `${driver}${car ? ` · ${car}` : ''}${ride.license_plate ? ` · ${ride.license_plate}` : ''}`,
+      url: '/',
+      tag: `ride-driver-${ride.id}`,
+      rideId: ride.id,
+      requireInteraction: true,
+    }));
+  }
+
+  if (!email) return;
   const intro = previousDriver
     ? `Your driver has changed. ${previousDriver} can no longer take your ride, so BrugRide has asked ${driver} to drive you.`
     : `${driver} will drive you.`;
@@ -74,7 +154,7 @@ export function notifyCustomerOfDriver(ride: RideRow, previousDriver?: string) {
     ['Driver', driver], ['Car', car], ['Number plate', ride.license_plate], ['Driver pass', ride.d_permit_number],
     ['From', ride.pickup_address], ['To', ride.dropoff_address],
   ];
-  return deliver('Driver email', sendMail({
+  return deliver('Driver email', sendMailWithRetry({
     to: email,
     subject: previousDriver ? `Your BrugRide driver has changed: ${driver}` : `Your BrugRide driver: ${driver}`,
     text: `${intro}\n\n${lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n')}\n\nBefore you get in, check that the driver and the number plate match.\nFollow your ride: ${link}\nQuestions? Call BrugRide: ${company.phoneDisplay}`,
@@ -84,6 +164,49 @@ export function notifyCustomerOfDriver(ride: RideRow, previousDriver?: string) {
       <p style="margin: 16px 0; padding: 12px; background: #fef3c7; border-radius: 10px;">Before you get in, check that the driver and the number plate match.</p>
       <p style="margin: 0;"><a href="${esc(link)}" style="background: #f59e0b; color: #000; font-weight: 700; padding: 12px 20px; border-radius: 10px; text-decoration: none;">Follow your ride</a></p>
       <p style="margin: 16px 0 0;">Questions? Call BrugRide: <a href="tel:${company.phone}">${company.phoneDisplay}</a></p>`),
+  }));
+}
+
+/** Tell an app customer via Web Push that their driver is on the way. */
+export function notifyCustomerOfArrival(ride: RideRow) {
+  if (!ride.user_id) return;
+  const driver = driverName(ride);
+  const car = vehicleLabel(ride);
+  deliver('Driver arriving push', sendPushToUser(ride.user_id, {
+    title: 'Your BrugRide taxi is on the way',
+    body: [driver, car, ride.license_plate].filter(Boolean).join(' · ') || `Heading to ${ride.pickup_address}`,
+    url: '/',
+    tag: `ride-arriving-${ride.id}`,
+    rideId: ride.id,
+  }));
+}
+
+/** Tell the customer when BrugRide cancels a ride (Web Push + Email). */
+export function notifyCustomerOfCancellation(ride: RideRow) {
+  if (ride.user_id) {
+    deliver('Customer cancellation push', sendPushToUser(ride.user_id, {
+      title: 'BrugRide cancelled your ride',
+      body: `Call ${company.phoneDisplay} and we will arrange another taxi for you.`,
+      url: '/',
+      tag: `ride-cancelled-${ride.id}`,
+      rideId: ride.id,
+      requireInteraction: true,
+    }));
+  }
+
+  const { email, name } = customerOf(ride);
+  if (!email) return;
+  const lines: [string, unknown][] = [
+    ['Reference', rideReference(ride.id)], ...rideLines(ride).filter(([label]) => label !== 'Note'),
+  ];
+  return deliver('Customer cancellation email', sendMailWithRetry({
+    to: email,
+    subject: `Your BrugRide booking was cancelled (${rideReference(ride.id)})`,
+    text: `Hello ${name},\n\nSorry, BrugRide had to cancel your ride request.\n\n${lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n')}\n\nCall or WhatsApp BrugRide to arrange another taxi: ${company.phoneDisplay}`,
+    html: emailLayout(`
+      <p style="margin: 0 0 16px;">Hello ${esc(name)},<br><b>Sorry, BrugRide had to cancel your ride request.</b></p>
+      <table style="border-collapse: collapse; font-size: 15px;">${lines.map(([k, v]) => row(k, v)).join('')}</table>
+      <p style="margin: 16px 0 0;">Call BrugRide and we will arrange another taxi for you: <a href="tel:${company.phone}">${company.phoneDisplay}</a></p>`),
   }));
 }
 
@@ -97,7 +220,7 @@ export function notifyCustomerOfBooking(ride: RideRow) {
   const lines: [string, unknown][] = [
     ['Reference', rideReference(ride.id)], ...rideLines(ride).filter(([label]) => label !== 'Note'),
   ];
-  return deliver('Booking received email', sendMail({
+  return deliver('Booking received email', sendMailWithRetry({
     to: email,
     subject: `BrugRide received your booking request (${rideReference(ride.id)})`,
     text: `Hello ${name},\n\nBrugRide received your booking request.\n\n${lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n')}\n\nYour driver's name, car and number plate appear on this page as soon as BrugRide confirms them:\n${link}\n\nNeed to change something? Call BrugRide: ${company.phoneDisplay}`,

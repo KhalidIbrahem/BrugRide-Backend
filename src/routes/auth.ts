@@ -5,7 +5,7 @@ import { sendVerificationEmail } from '../utils/email';
 import { config, isOwnerEmail } from '../config';
 import { requireAuth } from '../middleware/auth';
 import crypto from 'crypto';
-import { isEmail, isUuid } from '../utils/validate';
+import { isEmail, isPhone, isUuid } from '../utils/validate';
 
 const router = Router();
 
@@ -136,6 +136,10 @@ router.patch('/me', requireAuth, async (req: Request, res: Response) => {
     res.status(400).json({ message: 'Please check your profile details.' });
     return;
   }
+  if (typeof phone === 'string' && phone.trim() !== '' && !isPhone(phone)) {
+    res.status(400).json({ message: 'Please enter a valid phone number.' });
+    return;
+  }
 
   const updates: string[] = [];
   const values: any[] = [];
@@ -143,15 +147,15 @@ router.patch('/me', requireAuth, async (req: Request, res: Response) => {
 
   if (firstName !== undefined) {
     updates.push(`first_name = $${idx++}`);
-    values.push(firstName);
+    values.push(firstName.trim());
   }
   if (lastName !== undefined) {
     updates.push(`last_name = $${idx++}`);
-    values.push(lastName);
+    values.push(lastName.trim());
   }
   if (phone !== undefined) {
     updates.push(`phone = $${idx++}`);
-    values.push(phone || null);
+    values.push(phone.trim() || null);
   }
 
   if (!updates.length) {

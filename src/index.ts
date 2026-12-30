@@ -13,6 +13,8 @@ import safetyRoutes from './routes/safety';
 import geoRoutes from './routes/geo';
 import ownerRoutes from './routes/owner';
 import websiteRoutes from './routes/website';
+import pushRoutes from './routes/push';
+import { initPush } from './utils/push';
 import { publishedRates } from './utils/fare';
 import { trackPage } from './track';
 import { webApp } from './web';
@@ -71,6 +73,7 @@ app.use('/v1/safety', safetyRoutes);
 app.use('/v1/geo', geoRoutes);
 app.use('/v1/owner', ownerRoutes);
 app.use('/v1/web', websiteRoutes);
+app.use('/v1/push', pushRoutes);
 app.use('/v1', (_req, res) => {
   res.status(404).json({ message: 'Not found' });
 });
@@ -98,12 +101,17 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
 async function start() {
   assertProductionConfig();
   await runMigrations();
+  await initPush();
   app.listen(config.port, () => {
     console.log(`BrugRide API running on port ${config.port} [${config.nodeEnv}]`);
     console.log(`Install page with QR code: ${config.publicUrl}/install`);
     if (config.demoRides) console.log('Demo rides are ON: drivers and trips are simulated.');
     else if (config.ownerEmails.length) console.log(`Bookings go to the owner: ${config.ownerEmails.join(', ')}`);
     else console.log('OWNER_EMAILS is NOT set: nobody can give rides to a driver. Add it to .env.');
+    console.log('Web Push notifications are READY.');
+    if (config.telegram.botToken && config.telegram.chatIds.length) {
+      console.log(`Telegram alerts are ON (${config.telegram.chatIds.length} chat(s)).`);
+    }
     if (!emailConfigured) console.log('Email is NOT set up: sign-in codes are printed here instead.');
   });
 }

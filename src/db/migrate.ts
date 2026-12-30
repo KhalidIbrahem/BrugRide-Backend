@@ -209,6 +209,27 @@ CREATE INDEX IF NOT EXISTS idx_ride_driver_events_ride ON ride_driver_events(rid
 
 -- Payment happens in the taxi (cash, card or Payconiq), not in the app
 UPDATE payment_methods SET label = 'Pay in the taxi' WHERE type = 'cash' AND label = 'Cash';
+
+-- Persistent server settings (such as auto-generated VAPID keys for Web Push)
+CREATE TABLE IF NOT EXISTS app_settings (
+  key VARCHAR(100) PRIMARY KEY,
+  value TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Browser / PWA push notification subscriptions for owners and customers
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  endpoint TEXT UNIQUE NOT NULL,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  user_agent TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);
+CREATE INDEX IF NOT EXISTS idx_rides_status_created ON rides(status, created_at DESC);
 `;
 
 // The owner of BrugRide drives himself, so he is the first driver. His name comes from the

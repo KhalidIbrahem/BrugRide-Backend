@@ -134,3 +134,21 @@ export async function recordCompletion(driverId: string | null, userId: string |
   if (driverId) await pool.query('UPDATE drivers SET is_available = true, total_rides = total_rides + 1 WHERE id = $1', [driverId]);
   if (userId) await pool.query('UPDATE users SET total_rides = total_rides + 1 WHERE id = $1', [userId]);
 }
+
+/**
+ * Cancels abandoned ASAP app requests that waited too long without a driver, so they stop
+ * burying fresh requests in Dispatch and stop locking the customer out of future bookings.
+ * Scheduled website/phone bookings (or rides with a pickup time) are never expired here.
+ */
+export async function expireStaleSearchingRides() {
+  await pool.query(
+    `UPDATE rides
+     SET status = 'cancelled',
+         cancel_reason = 'Expired — no driver confirmed in time'
+     WHERE status = 'searching'
+       AND source = 'app'
+       AND pickup_at IS NULL
+       AND created_at < NOW() - make_interval(mins => $1)`,
+    [config.rideSearchExpiryMinutes]
+  );
+}

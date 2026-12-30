@@ -4,7 +4,7 @@ import { requireAuth } from '../middleware/auth';
 import { config } from '../config';
 import { isCoord, isText, isUuid } from '../utils/validate';
 import { isVehicleType, quote } from '../utils/fare';
-import { RIDE_SELECT, formatRide, loadRide, recordCompletion, vehicleLabel } from '../utils/rideData';
+import { RIDE_SELECT, expireStaleSearchingRides, formatRide, loadRide, recordCompletion, vehicleLabel } from '../utils/rideData';
 import { notifyOwnersOfCancellation, notifyOwnersOfRequest } from '../utils/notify';
 
 const router = Router();
@@ -96,38 +96,57 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
   }
 
   await finishAbandonedDemoRides();
-  const { rowCount: stillActive } = await pool.query(
-    `SELECT 1 FROM rides WHERE user_id = $1 AND status NOT IN ('completed', 'cancelled') LIMIT 1`,
-    [req.userId]
-  );
-  if (stillActive) {
-    res.status(409).json({ message: 'You already have a ride in progress.' });
-    return;
-  }
+  await expireStaleSearchingRides();
 
-  // A payment method must belong to the customer who is booking.
-  const { rows: payment } = isUuid(paymentMethodId)
-    ? await pool.query('SELECT id FROM payment_methods WHERE id = $1 AND user_id = $2', [paymentMethodId, req.userId])
-    : { rows: [] };
-
+  // Compute the fare before locking so the external routing call never holds a DB lock
   const price = await quote({ lat: pickupLat, lng: pickupLng }, { lat: dropoffLat, lng: dropoffLng });
 
-  const { rows } = await pool.query(
-    `INSERT INTO rides (user_id, pickup_lat, pickup_lng, pickup_address,
-       dropoff_lat, dropoff_lng, dropoff_address, vehicle_type, fare, distance, duration,
-       payment_method_id, note, fixed_route)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-     RETURNING id`,
-    [req.userId, pickupLat, pickupLng, pickupAddress.trim(),
-     dropoffLat, dropoffLng, dropoffAddress.trim(), vehicleType,
-     price.fares[vehicleType as keyof typeof price.fares], price.distance, price.duration,
-     payment[0]?.id ?? null, note?.trim() || null,
-     price.fixed[vehicleType as keyof typeof price.fixed] ? price.fixedRoute : null]
-  );
+  const client = await pool.connect();
+  let rideId: string;
+  try {
+    await client.query('BEGIN');
+    // Serialize concurrent booking requests from the same customer to prevent duplicate rides
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [req.userId]);
 
-  if (config.demoRides) await assignDemoDriver(rows[0].id);
+    const { rowCount: stillActive } = await client.query(
+      `SELECT 1 FROM rides WHERE user_id = $1 AND status NOT IN ('completed', 'cancelled') LIMIT 1`,
+      [req.userId]
+    );
+    if (stillActive) {
+      await client.query('ROLLBACK');
+      res.status(409).json({ message: 'You already have a ride in progress.' });
+      return;
+    }
 
-  const ride = (await loadRide(rows[0].id))!;
+    // A payment method must belong to the customer who is booking.
+    const { rows: payment } = isUuid(paymentMethodId)
+      ? await client.query('SELECT id FROM payment_methods WHERE id = $1 AND user_id = $2', [paymentMethodId, req.userId])
+      : { rows: [] };
+
+    const { rows } = await client.query(
+      `INSERT INTO rides (user_id, pickup_lat, pickup_lng, pickup_address,
+         dropoff_lat, dropoff_lng, dropoff_address, vehicle_type, fare, distance, duration,
+         payment_method_id, note, fixed_route)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+       RETURNING id`,
+      [req.userId, pickupLat, pickupLng, pickupAddress.trim(),
+       dropoffLat, dropoffLng, dropoffAddress.trim(), vehicleType,
+       price.fares[vehicleType as keyof typeof price.fares], price.distance, price.duration,
+       payment[0]?.id ?? null, note?.trim() || null,
+       price.fixed[vehicleType as keyof typeof price.fixed] ? price.fixedRoute : null]
+    );
+    rideId = rows[0].id;
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  if (config.demoRides) await assignDemoDriver(rideId);
+
+  const ride = (await loadRide(rideId))!;
   // A real ride waits for the owner to choose the driver.
   if (!config.demoRides) notifyOwnersOfRequest(ride);
   res.status(201).json(formatRide(ride));
@@ -136,6 +155,7 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
 // GET /rides/:id
 router.get('/:id', requireAuth, async (req: Request, res: Response) => {
   await advanceDemoRide(req.params.id as string, req.userId!);
+  await expireStaleSearchingRides();
   const ride = await loadRide(req.params.id as string);
   if (!ride || ride.user_id !== req.userId) {
     res.status(404).json({ message: 'Ride not found' });
@@ -202,6 +222,7 @@ router.post('/:id/rate', requireAuth, async (req: Request, res: Response) => {
 
 // GET /rides?page=1 — ride history
 router.get('/', requireAuth, async (req: Request, res: Response) => {
+  await expireStaleSearchingRides();
   const page = Math.max(1, parseInt(req.query.page as string) || 1);
   const limit = 20;
 
