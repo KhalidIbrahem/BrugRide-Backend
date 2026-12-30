@@ -44,15 +44,19 @@ export async function sendMail(mail: Mail): Promise<'email' | 'console'> {
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Retries background notification emails on transient SMTP errors (timeouts, brief relay hiccups). */
+/** Retries background notification emails on transient SMTP errors (timeouts, brief relay hiccups). Permanent 5xx errors are not retried. */
 export async function sendMailWithRetry(mail: Mail, delaysMs = [0, 2_000, 6_000]): Promise<'email' | 'console'> {
   let lastErr: unknown;
   for (let i = 0; i < delaysMs.length; i++) {
     if (delaysMs[i] > 0) await wait(delaysMs[i]);
     try {
       return await sendMail(mail);
-    } catch (err) {
+    } catch (err: any) {
       lastErr = err;
+      const code = Number(err?.responseCode);
+      if (Number.isFinite(code) && code >= 500 && code < 600) {
+        throw err;
+      }
     }
   }
   throw lastErr;

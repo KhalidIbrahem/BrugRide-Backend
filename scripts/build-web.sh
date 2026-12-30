@@ -9,7 +9,7 @@ REF="${WEB_APP_REF:-main}"
 
 rm -rf .web-src web
 git clone --depth 1 --branch "$REF" "$REPO" .web-src
-(cd .web-src && npm ci && npx expo export -p web)
+(cd .web-src && npm ci --include=dev && npx --no-install expo export -p web)
 mv .web-src/dist web
 rm -rf .web-src
 test -f web/index.html

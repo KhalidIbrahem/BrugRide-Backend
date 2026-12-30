@@ -4,6 +4,7 @@ import { requireAuth } from '../middleware/auth';
 import { isUuid } from '../utils/validate';
 
 const router = Router();
+const MAX_PAYMENT_METHODS = 5;
 
 router.param('id', (_req, res, next, id) => {
   if (isUuid(id)) next();
@@ -21,9 +22,19 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
 
 // POST /payments
 router.post('/', requireAuth, async (req: Request, res: Response) => {
+  const body = req.body ?? {};
   // Customers pay the driver in the taxi (cash, card or Payconiq). Paying in the app needs a payment provider.
-  if (req.body?.type !== 'cash') {
+  if (body.type !== 'cash') {
     res.status(400).json({ message: 'Payment is made in the taxi: cash, card or Payconiq.' });
+    return;
+  }
+
+  const { rows: countRows } = await pool.query(
+    'SELECT COUNT(*)::int AS n FROM payment_methods WHERE user_id = $1',
+    [req.userId]
+  );
+  if ((countRows[0]?.n ?? 0) >= MAX_PAYMENT_METHODS) {
+    res.status(400).json({ message: `You can save at most ${MAX_PAYMENT_METHODS} payment methods.` });
     return;
   }
 

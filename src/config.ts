@@ -19,17 +19,56 @@ function lanAddress(): string {
   return 'localhost';
 }
 
+function parseTrustProxy(raw: string | undefined): number {
+  const v = (raw || '').trim().toLowerCase();
+  if (!v || v === '0' || v === 'false') return 0;
+  if (v === 'true') return 1;
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function buildAllowedOrigins(publicUrl: string): string[] {
+  const defaults = [
+    'https://www.brugride.be',
+    'https://brugride.be',
+    'https://app.brugride.be',
+  ];
+  const fromEnv = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  const origins = fromEnv.length ? fromEnv : defaults;
+  try {
+    const pubOrigin = new URL(publicUrl).origin;
+    if (!origins.includes(pubOrigin)) origins.push(pubOrigin);
+  } catch {
+    // ignore malformed PUBLIC_URL; assertProductionConfig checks it in production
+  }
+  return Array.from(new Set(origins));
+}
+
+const publicUrl = (process.env.PUBLIC_URL || `http://${lanAddress()}:${port}`).replace(/\/+$/, '');
+
 export const config = {
   port,
   nodeEnv,
   isProduction: nodeEnv === 'production',
 
   /** Where customers open the app. The install QR code points here. */
-  publicUrl: (process.env.PUBLIC_URL || `http://${lanAddress()}:${port}`).replace(/\/+$/, ''),
+  publicUrl,
   /** Folder with the exported web app (`npm run build:web` in the mobile repo). */
   webDir: path.resolve(process.env.WEB_DIR || '../brigride-mobile/dist'),
   /** Number of proxies in front of the server (1 on most hosts). */
-  trustProxy: parseInt(process.env.TRUST_PROXY || '0', 10),
+  trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
+  /** Allowed browser origins for CORS on /v1 endpoints. */
+  allowedOrigins: buildAllowedOrigins(publicUrl),
+  /** Shared secret set by Cloudflare Transform Rule / Worker to block direct origin bypasses in production. */
+  originVerifySecret: (process.env.ORIGIN_VERIFY_SECRET || '').trim(),
+  /** Cloudflare Turnstile keys (verification is enforced automatically whenever secretKey is set). */
+  turnstile: {
+    secretKey: (process.env.TURNSTILE_SECRET_KEY || '').trim(),
+    siteKey: (process.env.TURNSTILE_SITE_KEY || '').trim(),
+  },
   /** Demo mode: sample drivers, and rides that progress on their own. Never real cars. */
   demoRides: process.env.DEMO_RIDES === 'true',
   /**
@@ -113,6 +152,9 @@ export function assertProductionConfig() {
   if (!process.env.PUBLIC_URL?.startsWith('https://')) problems.push('PUBLIC_URL must be an https:// address');
   if (!config.demoRides && !config.ownerEmails.length) {
     problems.push('OWNER_EMAILS is required: without an owner nobody can give a ride to a driver');
+  }
+  if (Boolean(config.turnstile.siteKey) !== Boolean(config.turnstile.secretKey)) {
+    problems.push('TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY must both be set or both be empty');
   }
   if (problems.length) throw new Error(`Invalid production configuration:\n- ${problems.join('\n- ')}`);
 }

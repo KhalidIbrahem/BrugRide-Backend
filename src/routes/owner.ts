@@ -1,8 +1,8 @@
 import { Router, Request, Response } from 'express';
 import { pool } from '../db/pool';
 import { requireAuth, requireOwner } from '../middleware/auth';
-import { config } from '../config';
-import { isCoord, isEmail, isPhone, isText, isUuid } from '../utils/validate';
+import { config, isOwnerEmail } from '../config';
+import { canonicalEmail, isCoord, isEmail, isPhone, isText, isUuid } from '../utils/validate';
 import { isVehicleType, quote } from '../utils/fare';
 import { RIDE_SELECT, expireStaleSearchingRides, formatOwnerRide, loadRide, recordCompletion, vehicleLabel } from '../utils/rideData';
 import { notifyCustomerOfArrival, notifyCustomerOfCancellation, notifyCustomerOfDriver } from '../utils/notify';
@@ -323,21 +323,25 @@ const MOVES: Record<string, string[]> = {
   cancelled: ['searching', 'driver_assigned', 'driver_arriving'],
 };
 
-// POST /owner/rides/:id/status { status }
+// POST /owner/rides/:id/status { status, silent? }
 router.post('/rides/:id/status', async (req: Request, res: Response) => {
   const status = req.body?.status;
+  const silent = req.body?.silent === true;
   const from = typeof status === 'string' ? MOVES[status] : undefined;
   if (!from) {
     res.status(400).json({ message: 'Unknown status' });
     return;
   }
+  const cancelReason = silent ? 'Cancelled as spam' : 'Cancelled by BrugRide';
   const { rows } = await pool.query(
     `UPDATE rides SET status = $1::varchar,
        completed_at = CASE WHEN $1::varchar = 'completed' THEN NOW() ELSE completed_at END,
-       cancel_reason = CASE WHEN $1::varchar = 'cancelled' THEN 'Cancelled by BrugRide' ELSE cancel_reason END
+       cancelled_at = CASE WHEN $1::varchar = 'cancelled' THEN NOW() ELSE cancelled_at END,
+       cancelled_by = CASE WHEN $1::varchar = 'cancelled' THEN 'owner' ELSE cancelled_by END,
+       cancel_reason = CASE WHEN $1::varchar = 'cancelled' THEN $4::text ELSE cancel_reason END
      WHERE id = $2 AND status = ANY($3::varchar[])
      RETURNING driver_id, user_id`,
-    [status, req.params.id, from]
+    [status, req.params.id, from, cancelReason]
   );
   if (!rows.length) {
     res.status(409).json({ message: "This ride can't take that step now. Refresh and try again." });
@@ -349,8 +353,69 @@ router.post('/rides/:id/status', async (req: Request, res: Response) => {
   }
   const updated = (await loadRide(req.params.id as string))!;
   if (status === 'driver_arriving') notifyCustomerOfArrival(updated);
-  if (status === 'cancelled') notifyCustomerOfCancellation(updated);
+  if (status === 'cancelled' && !silent) notifyCustomerOfCancellation(updated);
   res.json(formatOwnerRide(updated));
+});
+
+// POST /owner/users/:id/ban — suspend an abusive account AND all non-owner aliases sharing its canonical email
+router.post('/users/:id/ban', async (req: Request, res: Response) => {
+  const targetId = req.params.id as string;
+  const { rows: targetRows } = await pool.query(
+    'SELECT id, email, canonical_email FROM users WHERE id = $1',
+    [targetId]
+  );
+  if (!targetRows.length) {
+    res.status(404).json({ message: 'User not found' });
+    return;
+  }
+  if (isOwnerEmail(targetRows[0].email)) {
+    res.status(400).json({ message: 'Cannot ban a BrugRide owner account.' });
+    return;
+  }
+
+  const canon = targetRows[0].canonical_email || canonicalEmail(targetRows[0].email);
+  const client = await pool.connect();
+  let cancelledRides = 0;
+  try {
+    await client.query('BEGIN');
+    const { rows: matchingUsers } = await client.query(
+      'SELECT id, email FROM users WHERE id = $1 OR canonical_email = $2 FOR UPDATE',
+      [targetId, canon]
+    );
+    const idsToBan = matchingUsers
+      .filter((u) => !isOwnerEmail(u.email))
+      .map((u) => u.id as string);
+
+    if (idsToBan.length) {
+      await client.query(
+        'UPDATE users SET is_banned = true, token_version = token_version + 1 WHERE id = ANY($1::uuid[])',
+        [idsToBan]
+      );
+      await client.query(
+        'DELETE FROM push_subscriptions WHERE user_id = ANY($1::uuid[])',
+        [idsToBan]
+      );
+      const { rows: cancelled } = await client.query(
+        `UPDATE rides
+         SET status = 'cancelled',
+             cancel_reason = 'Cancelled as spam',
+             cancelled_at = NOW(),
+             cancelled_by = 'owner'
+         WHERE user_id = ANY($1::uuid[]) AND status = 'searching'
+         RETURNING id`,
+        [idsToBan]
+      );
+      cancelledRides = cancelled.length;
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  res.json({ banned: true, cancelledRides });
 });
 
 // POST /owner/rides — a booking taken by phone

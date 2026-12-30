@@ -4,6 +4,7 @@ import { requireAuth } from '../middleware/auth';
 import { isCoord, isText, isUuid } from '../utils/validate';
 
 const router = Router();
+const MAX_SAVED_PLACES = 20;
 
 router.param('id', (_req, res, next, id) => {
   if (isUuid(id)) next();
@@ -21,16 +22,38 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
 
 // POST /places
 router.post('/', requireAuth, async (req: Request, res: Response) => {
-  const { name, icon, location } = req.body;
-  if (!isText(name, 100) || !isCoord(location?.latitude, location?.longitude) || !isText(location?.address, 300)) {
+  const { name, icon, location } = req.body ?? {};
+  const locationName = location?.name;
+  const hasLocationName = locationName !== undefined && locationName !== null && locationName !== '';
+  if (!isText(name, 100) ||
+      !isCoord(location?.latitude, location?.longitude) ||
+      !isText(location?.address, 300) ||
+      (hasLocationName && !isText(locationName, 150))) {
     res.status(400).json({ message: 'name and location (latitude, longitude, address) are required' });
+    return;
+  }
+
+  const { rows: countRows } = await pool.query(
+    'SELECT COUNT(*)::int AS n FROM saved_places WHERE user_id = $1',
+    [req.userId]
+  );
+  if ((countRows[0]?.n ?? 0) >= MAX_SAVED_PLACES) {
+    res.status(400).json({ message: `You can save at most ${MAX_SAVED_PLACES} places.` });
     return;
   }
 
   const { rows } = await pool.query(
     `INSERT INTO saved_places (user_id, name, icon, location_lat, location_lng, location_address, location_name)
      VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-    [req.userId, name, ['home', 'briefcase', 'star'].includes(icon) ? icon : 'star', location.latitude, location.longitude, location.address, location.name || null]
+    [
+      req.userId,
+      name.trim(),
+      ['home', 'briefcase', 'star'].includes(icon) ? icon : 'star',
+      location.latitude,
+      location.longitude,
+      location.address.trim(),
+      hasLocationName ? locationName.trim() : null,
+    ]
   );
 
   res.status(201).json(formatPlace(rows[0]));

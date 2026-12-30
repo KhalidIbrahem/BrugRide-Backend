@@ -1,13 +1,27 @@
+import crypto from 'crypto';
 import { Router, Request, Response } from 'express';
 import { pool } from '../db/pool';
 import { requireAuth } from '../middleware/auth';
-import { config } from '../config';
-import { isCoord, isText, isUuid } from '../utils/validate';
+import { company, config } from '../config';
+import { canonicalEmail, isCoord, isPhone, isText, isUuid } from '../utils/validate';
+import { validateRideCoords } from '../utils/geofence';
 import { isVehicleType, quote } from '../utils/fare';
 import { RIDE_SELECT, expireStaleSearchingRides, formatRide, loadRide, recordCompletion, vehicleLabel } from '../utils/rideData';
 import { notifyOwnersOfCancellation, notifyOwnersOfRequest } from '../utils/notify';
 
 const router = Router();
+
+/** Privacy-preserving persistent key for per-person abuse caps that survives DELETE /v1/auth/me. */
+const abuseKey = (email: string) =>
+  crypto.createHash('sha256').update(canonicalEmail(email)).digest('hex');
+
+// Periodically prune abuse ledger entries older than 24 hours
+const abuseCleanup = setInterval(() => {
+  pool.query(`DELETE FROM abuse_events WHERE created_at < NOW() - INTERVAL '24 hours'`).catch((err) => {
+    console.error('Abuse event cleanup failed:', (err as Error).message);
+  });
+}, 15 * 60_000);
+abuseCleanup.unref();
 
 router.param('id', (_req, res, next, id) => {
   if (isUuid(id)) next();
@@ -72,9 +86,14 @@ async function assignDemoDriver(rideId: string) {
 
 // POST /rides/estimate
 router.post('/estimate', requireAuth, async (req: Request, res: Response) => {
-  const { pickup, dropoff } = req.body;
+  const { pickup, dropoff } = req.body ?? {};
   if (!isCoord(pickup?.lat, pickup?.lng) || !isCoord(dropoff?.lat, dropoff?.lng)) {
     res.status(400).json({ message: 'pickup and dropoff with lat/lng are required' });
+    return;
+  }
+  const area = validateRideCoords(pickup, dropoff);
+  if (!area.ok) {
+    res.status(400).json({ message: area.message });
     return;
   }
   res.json(await quote(pickup, dropoff));
@@ -86,12 +105,29 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
     pickupLat, pickupLng, pickupAddress,
     dropoffLat, dropoffLng, dropoffAddress,
     vehicleType, paymentMethodId, note,
-  } = req.body;
+  } = req.body ?? {};
 
   if (!isCoord(pickupLat, pickupLng) || !isCoord(dropoffLat, dropoffLng) ||
       !isText(pickupAddress, 300) || !isText(dropoffAddress, 300) || !isVehicleType(vehicleType) ||
       (note !== undefined && note !== '' && !isText(note, 500))) {
     res.status(400).json({ message: 'Missing or invalid ride details' });
+    return;
+  }
+
+  const area = validateRideCoords({ lat: pickupLat, lng: pickupLng }, { lat: dropoffLat, lng: dropoffLng });
+  if (!area.ok) {
+    res.status(400).json({ message: area.message });
+    return;
+  }
+
+  // Require real customer contact details before creating a ride so the driver can reach them
+  const { rows: profileRows } = await pool.query(
+    'SELECT first_name, phone FROM users WHERE id = $1',
+    [req.userId]
+  );
+  const profile = profileRows[0];
+  if (!profile || !isText(profile.first_name, 100) || !isPhone(profile.phone)) {
+    res.status(400).json({ message: 'Please add your name and a valid phone number in your profile before booking a ride.' });
     return;
   }
 
@@ -101,12 +137,17 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
   // Compute the fare before locking so the external routing call never holds a DB lock
   const price = await quote({ lat: pickupLat, lng: pickupLng }, { lat: dropoffLat, lng: dropoffLng });
 
+  const keyHash = abuseKey(req.userEmail!);
+  const lockKeys = [`ride-user:${req.userId}`, `ride-abuse:${keyHash}`].sort();
+
   const client = await pool.connect();
   let rideId: string;
   try {
     await client.query('BEGIN');
-    // Serialize concurrent booking requests from the same customer to prevent duplicate rides
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [req.userId]);
+    // Serialize concurrent booking requests for this account and canonical email
+    for (const k of lockKeys) {
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [k]);
+    }
 
     const { rowCount: stillActive } = await client.query(
       `SELECT 1 FROM rides WHERE user_id = $1 AND status NOT IN ('completed', 'cancelled') LIMIT 1`,
@@ -115,6 +156,38 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
     if (stillActive) {
       await client.query('ROLLBACK');
       res.status(409).json({ message: 'You already have a ride in progress.' });
+      return;
+    }
+
+    // Persistent DB-backed anti-spam caps (3/hour, 8/24h), surviving DELETE /v1/auth/me & Gmail aliases
+    const [{ rows: rideCap }, { rows: abuseCap }] = await Promise.all([
+      client.query(
+        `SELECT
+           COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 hour')::int AS last_hour,
+           COUNT(*)::int AS last_day
+         FROM rides
+         WHERE user_id = $1 AND created_at > NOW() - INTERVAL '24 hours'`,
+        [req.userId]
+      ),
+      client.query(
+        `SELECT
+           COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 hour')::int AS last_hour,
+           COUNT(*)::int AS last_day
+         FROM abuse_events
+         WHERE key_hash = $1 AND event_type = 'ride_create' AND created_at > NOW() - INTERVAL '24 hours'`,
+        [keyHash]
+      ),
+    ]);
+    const lastHour = Math.max(rideCap[0]?.last_hour ?? 0, abuseCap[0]?.last_hour ?? 0);
+    const lastDay = Math.max(rideCap[0]?.last_day ?? 0, abuseCap[0]?.last_day ?? 0);
+    if (lastHour >= 3) {
+      await client.query('ROLLBACK');
+      res.status(429).json({ message: `Too many ride requests in the past hour. Please call BrugRide: ${company.phoneDisplay}.` });
+      return;
+    }
+    if (lastDay >= 8) {
+      await client.query('ROLLBACK');
+      res.status(429).json({ message: `Daily booking limit reached. Please call BrugRide: ${company.phoneDisplay}.` });
       return;
     }
 
@@ -136,6 +209,12 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
        price.fixed[vehicleType as keyof typeof price.fixed] ? price.fixedRoute : null]
     );
     rideId = rows[0].id;
+
+    await client.query(
+      `INSERT INTO abuse_events (key_hash, event_type) VALUES ($1, 'ride_create')`,
+      [keyHash]
+    );
+
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK');
@@ -166,31 +245,75 @@ router.get('/:id', requireAuth, async (req: Request, res: Response) => {
 
 // POST /rides/:id/cancel
 router.post('/:id/cancel', requireAuth, async (req: Request, res: Response) => {
-  const reason = isText(req.body?.reason, 500) ? req.body.reason : null;
-  const { rows } = await pool.query(
-    `UPDATE rides SET status = 'cancelled', cancel_reason = COALESCE($1, 'Cancelled by the customer')
-     WHERE id = $2 AND user_id = $3 AND status IN ('searching', 'driver_assigned', 'driver_arriving')
-     RETURNING id, driver_id`,
-    [reason, req.params.id, req.userId]
-  );
+  const keyHash = abuseKey(req.userEmail!);
+  const reason = isText(req.body?.reason, 500) ? req.body.reason.trim() : null;
 
-  if (!rows.length) {
-    res.status(400).json({ message: 'Ride cannot be cancelled' });
-    return;
+  const client = await pool.connect();
+  let cancelledId: string;
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`ride-cancel:${keyHash}`]);
+
+    const [{ rows: rideCancels }, { rows: abuseCancels }] = await Promise.all([
+      client.query(
+        `SELECT COUNT(*)::int AS n FROM rides
+         WHERE user_id = $1 AND status = 'cancelled' AND cancelled_by = 'customer'
+           AND COALESCE(cancelled_at, created_at) > NOW() - INTERVAL '1 hour'`,
+        [req.userId]
+      ),
+      client.query(
+        `SELECT COUNT(*)::int AS n FROM abuse_events
+         WHERE key_hash = $1 AND event_type = 'ride_cancel' AND created_at > NOW() - INTERVAL '1 hour'`,
+        [keyHash]
+      ),
+    ]);
+    if (Math.max(rideCancels[0]?.n ?? 0, abuseCancels[0]?.n ?? 0) >= 3) {
+      await client.query('ROLLBACK');
+      res.status(429).json({ message: `Too many cancellations in the past hour. Please call BrugRide: ${company.phoneDisplay}.` });
+      return;
+    }
+
+    const { rows } = await client.query(
+      `UPDATE rides
+       SET status = 'cancelled',
+           cancel_reason = COALESCE($1, 'Cancelled by the customer'),
+           cancelled_at = NOW(),
+           cancelled_by = 'customer'
+       WHERE id = $2 AND user_id = $3 AND status IN ('searching', 'driver_assigned', 'driver_arriving')
+       RETURNING id, driver_id`,
+      [reason, req.params.id, req.userId]
+    );
+
+    if (!rows.length) {
+      await client.query('ROLLBACK');
+      res.status(400).json({ message: 'Ride cannot be cancelled' });
+      return;
+    }
+
+    if (rows[0].driver_id) {
+      await client.query('UPDATE drivers SET is_available = true WHERE id = $1', [rows[0].driver_id]);
+    }
+    await client.query(
+      `INSERT INTO abuse_events (key_hash, event_type) VALUES ($1, 'ride_cancel')`,
+      [keyHash]
+    );
+    cancelledId = rows[0].id;
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
   }
 
-  if (rows[0].driver_id) {
-    await pool.query('UPDATE drivers SET is_available = true WHERE id = $1', [rows[0].driver_id]);
-  }
-
-  const ride = (await loadRide(rows[0].id))!;
+  const ride = (await loadRide(cancelledId))!;
   if (!config.demoRides) notifyOwnersOfCancellation(ride);
   res.json(formatRide(ride));
 });
 
 // POST /rides/:id/rate
 router.post('/:id/rate', requireAuth, async (req: Request, res: Response) => {
-  const { rating, comment } = req.body;
+  const { rating, comment } = req.body ?? {};
   if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
     res.status(400).json({ message: 'Rating must be between 1 and 5' });
     return;
@@ -198,13 +321,13 @@ router.post('/:id/rate', requireAuth, async (req: Request, res: Response) => {
 
   const { rows } = await pool.query(
     `UPDATE rides SET rating = $1, rating_comment = $2
-     WHERE id = $3 AND user_id = $4 AND status = 'completed'
+     WHERE id = $3 AND user_id = $4 AND status = 'completed' AND rating IS NULL
      RETURNING driver_id`,
-    [rating, isText(comment, 1000) ? comment : null, req.params.id, req.userId]
+    [rating, isText(comment, 1000) ? comment.trim() : null, req.params.id, req.userId]
   );
 
   if (!rows.length) {
-    res.status(400).json({ message: 'Ride not found or not completed' });
+    res.status(400).json({ message: 'Ride not found, not completed, or already rated' });
     return;
   }
 
@@ -223,7 +346,7 @@ router.post('/:id/rate', requireAuth, async (req: Request, res: Response) => {
 // GET /rides?page=1 — ride history
 router.get('/', requireAuth, async (req: Request, res: Response) => {
   await expireStaleSearchingRides();
-  const page = Math.max(1, parseInt(req.query.page as string) || 1);
+  const page = Math.min(1000, Math.max(1, parseInt(req.query.page as string, 10) || 1));
   const limit = 20;
 
   const { rows: countRows } = await pool.query('SELECT COUNT(*)::int AS n FROM rides WHERE user_id = $1', [req.userId]);

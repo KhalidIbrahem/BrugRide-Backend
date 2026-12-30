@@ -1,5 +1,5 @@
 import { pool } from '../db/pool';
-import { config } from '../config';
+import { company, config } from '../config';
 
 /** One ride with its driver, payment method, customer and the list of drivers it has had. */
 export const RIDE_SELECT = `
@@ -47,13 +47,22 @@ export const vehicleLabel = (row: { vehicle_color?: string; vehicle_make?: strin
 
 const coord = (v: unknown) => (v === null || v === undefined ? 0 : parseFloat(v as string));
 
-function formatDriver(row: RideRow) {
+function isDriverInfoMasked(row: RideRow): boolean {
+  if (row.status === 'cancelled') return true;
+  if (row.status === 'completed') {
+    const finishedAt = new Date(row.completed_at ?? row.created_at).getTime();
+    return Date.now() - finishedAt > 24 * 3600_000;
+  }
+  return false;
+}
+
+function formatDriver(row: RideRow, maskSensitive: boolean) {
   if (!row.d_first_name) return undefined;
   return {
     id: row.driver_id,
     firstName: row.d_first_name,
     lastName: row.d_last_name,
-    phone: row.d_phone,
+    phone: maskSensitive ? company.phone : row.d_phone,
     avatarUrl: row.d_avatar_url || undefined,
     rating: parseFloat(row.d_rating),
     totalRides: row.d_total_rides,
@@ -61,7 +70,7 @@ function formatDriver(row: RideRow) {
     vehicleModel: row.vehicle_model,
     vehicleColor: row.vehicle_color,
     licensePlate: row.license_plate,
-    permitNumber: row.d_permit_number || undefined,
+    permitNumber: maskSensitive ? undefined : (row.d_permit_number || undefined),
     isOwner: row.d_is_owner,
   };
 }
@@ -84,7 +93,7 @@ export function formatRide(row: RideRow) {
     },
     vehicleType: row.vehicle_type,
     status: row.status,
-    driver: formatDriver(row),
+    driver: formatDriver(row, isDriverInfoMasked(row)),
     /** Every driver this ride has had, oldest first. More than one means the driver changed. */
     driverHistory: row.driver_events ?? [],
     fare: parseFloat(row.fare),
@@ -122,6 +131,8 @@ export function customerOf(row: RideRow) {
 export function formatOwnerRide(row: RideRow) {
   return {
     ...formatRide(row),
+    driver: formatDriver(row, false),
+    userId: row.user_id || undefined,
     source: row.source as 'app' | 'phone' | 'web',
     reference: rideReference(row.id),
     customer: customerOf(row),
@@ -136,19 +147,21 @@ export async function recordCompletion(driverId: string | null, userId: string |
 }
 
 /**
- * Cancels abandoned ASAP app requests that waited too long without a driver, so they stop
- * burying fresh requests in Dispatch and stop locking the customer out of future bookings.
- * Scheduled website/phone bookings (or rides with a pickup time) are never expired here.
+ * Cancels abandoned ASAP app requests that waited too long without a driver, and
+ * unassigned scheduled website/phone bookings whose pickup time passed more than 6 hours ago.
  */
 export async function expireStaleSearchingRides() {
   await pool.query(
     `UPDATE rides
      SET status = 'cancelled',
-         cancel_reason = 'Expired — no driver confirmed in time'
+         cancel_reason = 'Expired — no driver confirmed in time',
+         cancelled_at = NOW(),
+         cancelled_by = 'system'
      WHERE status = 'searching'
-       AND source = 'app'
-       AND pickup_at IS NULL
-       AND created_at < NOW() - make_interval(mins => $1)`,
+       AND (
+         (source = 'app' AND pickup_at IS NULL AND created_at < NOW() - make_interval(mins => $1))
+         OR (source IN ('web', 'phone') AND pickup_at IS NOT NULL AND pickup_at < NOW() - INTERVAL '6 hours')
+       )`,
     [config.rideSearchExpiryMinutes]
   );
 }

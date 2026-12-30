@@ -9,9 +9,20 @@ export function webApp(): Router {
   const router = Router();
   const indexHtml = path.join(config.webDir, 'index.html');
 
-  const installQr = () => QRCode.toString(`${config.publicUrl}/install`, {
-    type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#090a0d', light: '#ffffff' },
-  });
+  let cachedQrPromise: Promise<string> | null = null;
+  const installQr = () => {
+    if (!cachedQrPromise) {
+      cachedQrPromise = QRCode.toString(`${config.publicUrl}/install`, {
+        type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#090a0d', light: '#ffffff' },
+      }).catch((err) => {
+        cachedQrPromise = null;
+        throw err;
+      });
+    }
+    return cachedQrPromise;
+  };
+  // Precompute the install QR code once at startup
+  void installQr().catch(() => {});
 
   router.get('/install', async (_req, res) => {
     res.type('html').send(installPage(await installQr()));
@@ -20,6 +31,7 @@ export function webApp(): Router {
   // The QR code on its own, to print or to place on the website
   router.get('/install/qr.svg', async (_req, res) => {
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
     res.type('image/svg+xml').send(await installQr());
   });
 

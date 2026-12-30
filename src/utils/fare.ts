@@ -1,4 +1,7 @@
 import { config } from '../config';
+import { TtlCache } from './cache';
+
+const routeCache = new TtlCache<{ km: number; minutes: number }>(500, 5 * 60_000);
 
 /**
  * Tariffs as published on brugride.be: the vehicle classes and metered formula of the
@@ -116,12 +119,18 @@ export function isNight(at = new Date()): boolean {
 
 /** Driving distance and time by road; falls back to a straight-line estimate when the route service is down. */
 async function roadRoute(pickup: Point, dropoff: Point): Promise<{ km: number; minutes: number }> {
+  const cacheKey = `${pickup.lat.toFixed(4)},${pickup.lng.toFixed(4)}->${dropoff.lat.toFixed(4)},${dropoff.lng.toFixed(4)}`;
+  const cached = routeCache.get(cacheKey);
+  if (cached) return cached;
+
   try {
     const url = `${config.routerUrl}/route/v1/driving/${pickup.lng},${pickup.lat};${dropoff.lng},${dropoff.lat}?overview=false`;
     const res = await fetch(url, { signal: AbortSignal.timeout(5000), headers: { 'User-Agent': 'BrugRide/1.0' } });
     const route = res.ok ? (await res.json() as any)?.routes?.[0] : null;
     if (route && Number.isFinite(route.distance) && Number.isFinite(route.duration)) {
-      return { km: route.distance / 1000, minutes: Math.max(1, Math.round(route.duration / 60)) };
+      const result = { km: route.distance / 1000, minutes: Math.max(1, Math.round(route.duration / 60)) };
+      routeCache.set(cacheKey, result);
+      return result;
     }
   } catch {
     // fall through to the estimate

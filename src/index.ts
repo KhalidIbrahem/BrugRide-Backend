@@ -1,7 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import { rateLimit } from 'express-rate-limit';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import { assertProductionConfig, company, config, emailConfigured } from './config';
 import { runMigrations } from './db/migrate';
 
@@ -16,34 +16,104 @@ import websiteRoutes from './routes/website';
 import pushRoutes from './routes/push';
 import { initPush } from './utils/push';
 import { publishedRates } from './utils/fare';
+import { getClientIp, hasValidOriginSecret } from './utils/turnstile';
 import { trackPage } from './track';
 import { webApp } from './web';
 
 const app = express();
 app.set('trust proxy', config.trustProxy);
 
-// Security
+// Security headers & CSP (allows Cloudflare Turnstile scripts/frames/connections)
 app.use(helmet({
   contentSecurityPolicy: {
     directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", 'https://challenges.cloudflare.com'],
+      frameSrc: ["'self'", 'https://challenges.cloudflare.com'],
+      connectSrc: ["'self'", 'https://challenges.cloudflare.com'],
+      objectSrc: ["'none'"],
+      frameAncestors: ["'none'"],
       // Forcing https would break the app on a local network address
       upgradeInsecureRequests: config.publicUrl.startsWith('https://') ? [] : null,
     },
   },
 }));
-app.use('/v1', cors({ origin: '*' }));
+
+// In production behind Cloudflare, reject direct-to-origin bypasses when ORIGIN_VERIFY_SECRET is set
+if (config.isProduction && config.originVerifySecret) {
+  app.use((req, res, next) => {
+    if (req.path === '/health') return next();
+    if (!hasValidOriginSecret(req)) {
+      res.status(403).json({ message: 'Forbidden' });
+      return;
+    }
+    next();
+  });
+}
+
+const DEV_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/;
+
+function isAllowedOrigin(origin: string): boolean {
+  if (config.allowedOrigins.includes(origin)) return true;
+  if (!config.isProduction && DEV_ORIGIN_RE.test(origin)) return true;
+  return false;
+}
+
+app.use('/v1', cors({
+  origin: (origin, callback) => {
+    // Allow requests without an Origin header (native mobile apps, health checks, server requests)
+    if (!origin) return callback(null, true);
+    if (isAllowedOrigin(origin)) return callback(null, true);
+    return callback(null, false);
+  },
+}));
 app.use('/v1', express.json({ limit: '100kb' }));
 
-const limit = (windowMs: number, max: number, message: string) =>
-  rateLimit({ windowMs, limit: max, standardHeaders: true, legacyHeaders: false, message: { message } });
+const rateLimitKey = (req: express.Request): string => ipKeyGenerator(getClientIp(req));
 
-// Per address; auth.ts also limits per email, so a shared hotel Wi-Fi is not locked out
-app.use('/v1/auth/code', limit(15 * 60_000, 20, 'Too many verification requests. Try again in 15 minutes.'));
+const limit = (windowMs: number, max: number, message: string) =>
+  rateLimit({
+    windowMs,
+    limit: max,
+    keyGenerator: rateLimitKey,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { message },
+  });
+
+// Per address; auth.ts also limits per canonical email, so a shared hotel Wi-Fi is not locked out
+app.use('/v1/auth/code', limit(15 * 60_000, 10, 'Too many verification requests. Try again in 15 minutes.'));
 app.use('/v1/auth/verify', limit(15 * 60_000, 50, 'Too many attempts. Try again in 15 minutes.'));
-// The website's booking and contact forms need no sign-in, so they get a tight limit of their own
-// Only accepted bookings and messages count, so a visitor who mistypes a field is not locked out
+app.use('/v1/geo', limit(60_000, 30, 'Too many address lookups. Please slow down.'));
+app.use('/v1/rides/estimate', limit(60_000, 20, 'Too many fare requests. Please slow down.'));
+// Strict IP-level limits on ride creation and cancellation (non-POST requests skipped)
+app.post('/v1/rides', rateLimit({
+  windowMs: 60 * 60_000,
+  limit: 6,
+  skip: (req) => req.method !== 'POST',
+  keyGenerator: rateLimitKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: `Too many ride requests from this connection. Please call BrugRide: ${company.phoneDisplay}.` },
+}));
+app.post('/v1/rides/:id/cancel', rateLimit({
+  windowMs: 60 * 60_000,
+  limit: 6,
+  skip: (req) => req.method !== 'POST',
+  keyGenerator: rateLimitKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: `Too many cancellations from this connection. Please call BrugRide: ${company.phoneDisplay}.` },
+}));
+// Website booking & contact forms: burst limit on ALL requests + tighter limit on accepted ones
+app.use('/v1/web', limit(15 * 60_000, 20, `Too many requests from this connection. Please call ${company.phoneDisplay}.`));
 app.use('/v1/web', rateLimit({
-  windowMs: 15 * 60_000, limit: 8, skipFailedRequests: true, standardHeaders: true, legacyHeaders: false,
+  windowMs: 15 * 60_000,
+  limit: 8,
+  skipFailedRequests: true,
+  keyGenerator: rateLimitKey,
+  standardHeaders: true,
+  legacyHeaders: false,
   message: { message: `Too many requests from this connection. Please call ${company.phoneDisplay}.` },
 }));
 app.use('/v1', limit(60_000, 200, 'Too many requests. Please slow down.'));
@@ -56,7 +126,11 @@ app.get('/health', (_req, res) => {
 
 // What the app needs to know before sign-in
 app.get('/v1/config', (_req, res) => {
-  res.json({ demoRides: config.demoRides, company });
+  res.json({
+    demoRides: config.demoRides,
+    company,
+    turnstileSiteKey: config.turnstile.siteKey || null,
+  });
 });
 
 // Vehicle classes and fixed rates, as published on brugride.be
@@ -111,6 +185,12 @@ async function start() {
     console.log('Web Push notifications are READY.');
     if (config.telegram.botToken && config.telegram.chatIds.length) {
       console.log(`Telegram alerts are ON (${config.telegram.chatIds.length} chat(s)).`);
+    }
+    if (config.isProduction && !config.turnstile.secretKey) {
+      console.warn('WARNING: TURNSTILE_SECRET_KEY is not set; Turnstile bot verification is disabled.');
+    }
+    if (config.isProduction && !config.originVerifySecret) {
+      console.warn('WARNING: ORIGIN_VERIFY_SECRET is not set; direct origin requests are not blocked.');
     }
     if (!emailConfigured) console.log('Email is NOT set up: sign-in codes are printed here instead.');
   });

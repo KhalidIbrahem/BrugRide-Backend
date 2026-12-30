@@ -41,8 +41,14 @@ export function trackPage(): Router {
 
     const ride: RideRow | undefined = rows[0];
     const ended = !!ride && ['completed', 'cancelled'].includes(ride.status);
-    // A finished ride stays visible for a day, then the link stops working.
-    const expired = !!ride && ended && Date.now() - new Date(ride.completed_at ?? ride.created_at).getTime() > 24 * 3600_000;
+    const now = Date.now();
+    // Expire tracking links after 24h post-completion/cancellation, 24h past scheduled pickup,
+    // or 48h after creation for unscheduled rides.
+    const expired = !!ride && (
+      (ended && now - new Date(ride.completed_at ?? ride.cancelled_at ?? ride.created_at).getTime() > 24 * 3600_000) ||
+      (ride.pickup_at != null && now - new Date(ride.pickup_at).getTime() > 24 * 3600_000) ||
+      (ride.pickup_at == null && now - new Date(ride.created_at).getTime() > 48 * 3600_000)
+    );
     if (!ride || expired) {
       res.status(404).type('html').send(page('Link not found', `
         <h1>This link is no longer active</h1>
@@ -90,8 +96,9 @@ function rideView(ride: RideRow): string {
     ${ended ? '' : driver}
     <div class="card">
       ${ride.pickup_at ? `<p class="label">Pickup time</p><p>${esc(pickupTime(ride.pickup_at))}</p>` : ''}
+      ${ended ? '' : `
       <p class="label">From</p><p>${esc(ride.pickup_address)}</p>
-      <p class="label">To</p><p>${esc(ride.dropoff_address)}</p>
+      <p class="label">To</p><p>${esc(ride.dropoff_address)}</p>`}
       <p class="label">Vehicle</p><p>${esc(VEHICLE_CLASSES[ride.vehicle_type as VehicleType]?.name ?? ride.vehicle_type)}</p>
       ${fare > 0 ? `<p class="label">Price</p><p>€${fare.toFixed(0)}${ride.fixed_route ? ' · fixed rate' : ''}</p>` : ''}
     </div>

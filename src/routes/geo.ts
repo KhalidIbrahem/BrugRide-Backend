@@ -1,13 +1,17 @@
 import { Router, Request, Response } from 'express';
 import { config } from '../config';
 import { requireAuth } from '../middleware/auth';
+import { TtlCache } from '../utils/cache';
+import { isInExtendedZone } from '../utils/geofence';
 import { isCoord } from '../utils/validate';
 
 const router = Router();
 const BRUGES = { lat: 51.2093, lng: 3.2247 };
-const REGION = '1.5,49.4,7.3,53.7'; // Belgium and its surroundings
+const REGION = '1.4,48.6,7.5,53.6'; // Belgium and regional cross-border transfer hubs (incl. Paris CDG, AMS, DUS)
 
 type Place = { id: string; name: string; address: string; latitude: number; longitude: number };
+
+const geoCache = new TtlCache<Place[]>(500, 5 * 60_000);
 
 function toPlace(feature: any): Place {
   const p = feature.properties;
@@ -18,15 +22,23 @@ function toPlace(feature: any): Place {
   return { id: `${p.osm_type}${p.osm_id}`, name: p.name || street || address, address, latitude, longitude };
 }
 
-async function geocode(path: string): Promise<Place[]> {
-  const res = await fetch(`${config.geocoderUrl}${path}`, { signal: AbortSignal.timeout(6000) });
+async function geocode(cacheKey: string, path: string): Promise<Place[]> {
+  const cached = geoCache.get(cacheKey);
+  if (cached) return cached;
+
+  const res = await fetch(`${config.geocoderUrl}${path}`, {
+    signal: AbortSignal.timeout(6000),
+    headers: { 'User-Agent': 'BrugRide/1.0' },
+  });
   if (!res.ok) throw new Error(`Geocoder returned ${res.status}`);
   const body: any = await res.json();
   const seen = new Set<string>();
-  return (body.features || []).map(toPlace).filter((p: Place) => {
+  const places = (body.features || []).map(toPlace).filter((p: Place) => {
     const key = `${p.name}|${p.address}`;
     return seen.has(key) ? false : seen.add(key);
   });
+  geoCache.set(cacheKey, places);
+  return places;
 }
 
 // GET /geo/search?q=
@@ -40,7 +52,7 @@ router.get('/search', requireAuth, async (req: Request, res: Response) => {
     q, limit: '8', lat: String(BRUGES.lat), lon: String(BRUGES.lng), bbox: REGION,
   });
   try {
-    res.json(await geocode(`/api/?${params}`));
+    res.json(await geocode(`s:${q.toLowerCase()}`, `/api/?${params}`));
   } catch (err) {
     console.error('Address search failed:', (err as Error).message);
     res.status(502).json({ message: 'Address search is unavailable. Please try again.' });
@@ -55,9 +67,15 @@ router.get('/reverse', requireAuth, async (req: Request, res: Response) => {
     res.status(400).json({ message: 'lat and lng are required' });
     return;
   }
+  const inServiceArea = isInExtendedZone(lat, lng);
+  const latKey = lat.toFixed(4);
+  const lngKey = lng.toFixed(4);
   try {
-    const [place] = await geocode(`/reverse?${new URLSearchParams({ lat: String(lat), lon: String(lng) })}`);
-    res.json(place ? { address: place.address } : { address: null });
+    const [place] = await geocode(
+      `r:${latKey},${lngKey}`,
+      `/reverse?${new URLSearchParams({ lat: latKey, lon: lngKey })}`
+    );
+    res.json({ address: place ? place.address : null, inServiceArea });
   } catch (err) {
     console.error('Reverse geocoding failed:', (err as Error).message);
     res.status(502).json({ message: 'Could not look up this address.' });

@@ -230,6 +230,42 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 );
 CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);
 CREATE INDEX IF NOT EXISTS idx_rides_status_created ON rides(status, created_at DESC);
+
+-- Account moderation, immediate JWT revocation, canonical email anti-abuse, and OTP cleanup indexes
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS canonical_email VARCHAR(255);
+UPDATE users
+SET canonical_email = CASE
+  WHEN split_part(lower(trim(email)), '@', 2) IN ('gmail.com', 'googlemail.com') THEN
+    replace(split_part(split_part(lower(trim(email)), '@', 1), '+', 1), '.', '') || '@gmail.com'
+  ELSE lower(trim(email))
+END
+WHERE canonical_email IS NULL;
+CREATE INDEX IF NOT EXISTS idx_users_canonical_email ON users(canonical_email);
+
+ALTER TABLE verification_codes ADD COLUMN IF NOT EXISTS canonical_email VARCHAR(255);
+UPDATE verification_codes
+SET canonical_email = CASE
+  WHEN split_part(lower(trim(email)), '@', 2) IN ('gmail.com', 'googlemail.com') THEN
+    replace(split_part(split_part(lower(trim(email)), '@', 1), '+', 1), '.', '') || '@gmail.com'
+  ELSE lower(trim(email))
+END
+WHERE canonical_email IS NULL;
+CREATE INDEX IF NOT EXISTS idx_verification_expires ON verification_codes(expires_at);
+CREATE INDEX IF NOT EXISTS idx_verification_canonical ON verification_codes(canonical_email, created_at);
+
+ALTER TABLE rides ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
+ALTER TABLE rides ADD COLUMN IF NOT EXISTS cancelled_by VARCHAR(16);
+
+-- Persistent rate/abuse ledger (NOT cascade-deleted on DELETE /v1/auth/me) keyed by sha256(canonical_email)
+CREATE TABLE IF NOT EXISTS abuse_events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  key_hash VARCHAR(64) NOT NULL,
+  event_type VARCHAR(24) NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_abuse_events_lookup ON abuse_events(key_hash, event_type, created_at);
 `;
 
 // The owner of BrugRide drives himself, so he is the first driver. His name comes from the
