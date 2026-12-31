@@ -93,8 +93,14 @@ router.post('/code', async (req: Request, res: Response) => {
   try {
     const delivery = await sendVerificationEmail(normalized, code);
     res.json({ sessionId: rows[0].session_id, delivery });
-  } catch (err) {
-    console.error('Verification email failed:', (err as Error).message);
+  } catch (err: any) {
+    console.error('Verification email failed:', {
+      message: err?.message,
+      code: err?.code,
+      responseCode: err?.responseCode,
+      command: err?.command,
+      response: err?.response,
+    });
     await pool.query('DELETE FROM verification_codes WHERE session_id = $1', [rows[0].session_id]);
     res.status(502).json({ message: "We couldn't send the email. Please try again in a moment." });
   }

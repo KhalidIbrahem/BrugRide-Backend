@@ -77,7 +77,7 @@ export async function sendVerificationEmail(to: string, code: string): Promise<'
     console.log(`[DEV] Verification code for ${to}: ${code}`);
     return 'console';
   }
-  return sendMail({
+  return sendMailWithRetry({
     to,
     subject: `${code} is your BrugRide code`,
     text: `Your BrugRide verification code is: ${code}\n\nIt expires in ${config.code.expiryMinutes} minutes.\n\nIf you didn't request this, you can ignore this email.`,
@@ -87,5 +87,5 @@ export async function sendVerificationEmail(to: string, code: string): Promise<'
         <span style="font-size: 32px; font-weight: 700; letter-spacing: 8px; color: #f59e0b;">${esc(code)}</span>
       </div>
       <p style="color: #737373; font-size: 13px;">It expires in ${config.code.expiryMinutes} minutes. If you didn't request this, you can ignore this email.</p>`),
-  });
+  }, [0, 1_500]);
 }

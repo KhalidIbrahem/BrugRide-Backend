@@ -133,8 +133,8 @@ export const config = {
     ownerEmailAlerts: process.env.OWNER_EMAIL_ALERTS !== 'false',
     meta: {
       token: (process.env.WHATSAPP_META_TOKEN || '').trim(),
-      phoneNumberId: (process.env.WHATSAPP_META_PHONE_ID || '').trim(),
-      templateName: (process.env.WHATSAPP_META_TEMPLATE || '').trim(),
+      phoneNumberId: (process.env.WHATSAPP_META_PHONE_ID || process.env.WHATSAPP_META_PHONE_NUMBER_ID || '').trim(),
+      templateName: (process.env.WHATSAPP_META_TEMPLATE || process.env.WHATSAPP_META_TEMPLATE_NAME || '').trim(),
       templateLang: (process.env.WHATSAPP_META_TEMPLATE_LANG || 'en').trim(),
     },
     twilio: {
