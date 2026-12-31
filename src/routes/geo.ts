@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { config } from '../config';
+import { pool } from '../db/pool';
 import { requireAuth } from '../middleware/auth';
 import { TtlCache } from '../utils/cache';
 import { isInExtendedZone } from '../utils/geofence';
@@ -80,6 +81,32 @@ router.get('/reverse', requireAuth, async (req: Request, res: Response) => {
     console.error('Reverse geocoding failed:', (err as Error).message);
     res.status(502).json({ message: 'Could not look up this address.' });
   }
+});
+
+// GET /geo/nearby-drivers — anonymized coarse coordinates of online free taxis for HomeScreen map
+router.get('/nearby-drivers', requireAuth, async (_req: Request, res: Response) => {
+  const { rows } = await pool.query(
+    `SELECT d.current_lat, d.current_lng, d.vehicle_type, d.current_heading
+     FROM drivers d
+     WHERE d.is_active = true
+       AND (NOT d.is_demo OR $1::boolean)
+       AND d.current_lat IS NOT NULL
+       AND d.current_lng IS NOT NULL
+       AND (d.is_demo OR d.location_updated_at > NOW() - INTERVAL '10 minutes')
+       AND NOT EXISTS (
+         SELECT 1 FROM rides r
+         WHERE r.driver_id = d.id AND r.status IN ('driver_assigned', 'driver_arriving', 'in_progress')
+       )
+     LIMIT 12`,
+    [config.demoRides]
+  );
+  // Round to 3 decimal places (~110m) and strip all PII so only generic nearby taxi pins appear on Home
+  res.json(rows.map((r) => ({
+    latitude: Math.round(parseFloat(r.current_lat) * 1000) / 1000,
+    longitude: Math.round(parseFloat(r.current_lng) * 1000) / 1000,
+    vehicleType: r.vehicle_type,
+    heading: r.current_heading != null ? Math.round(parseFloat(r.current_heading)) : undefined,
+  })));
 });
 
 export default router;

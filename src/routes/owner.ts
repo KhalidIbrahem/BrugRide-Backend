@@ -4,8 +4,10 @@ import { requireAuth, requireOwner } from '../middleware/auth';
 import { config, isOwnerEmail } from '../config';
 import { canonicalEmail, isCoord, isEmail, isPhone, isText, isUuid } from '../utils/validate';
 import { isVehicleType, quote } from '../utils/fare';
-import { RIDE_SELECT, expireStaleSearchingRides, formatOwnerRide, loadRide, recordCompletion, vehicleLabel } from '../utils/rideData';
-import { notifyCustomerOfArrival, notifyCustomerOfCancellation, notifyCustomerOfDriver } from '../utils/notify';
+import { isInExtendedZone } from '../utils/geofence';
+import { RIDE_SELECT, buildLiveRideState, expireStaleSearchingRides, formatOwnerRide, loadRide, recordCompletion, vehicleLabel } from '../utils/rideData';
+import { notifyCustomerOfArrival, notifyCustomerOfCancellation, notifyCustomerOfDriver, notifyDriverOfAssignment } from '../utils/notify';
+import { getWhatsAppStatus, sendWhatsAppToOwners } from '../utils/whatsapp';
 
 /**
  * The owner's side of BrugRide: register drivers at any moment, take bookings by phone,
@@ -25,11 +27,14 @@ const OPEN = ['searching', ...ACTIVE];
 // ---------------------------------------------------------------- drivers
 
 function formatDriver(row: any) {
+  const updatedMs = row.location_updated_at ? new Date(row.location_updated_at).getTime() : 0;
+  const fresh = updatedMs > 0 && Date.now() - updatedMs <= 10 * 60_000;
   return {
     id: row.id,
     firstName: row.first_name,
     lastName: row.last_name,
     phone: row.phone,
+    email: row.email || undefined,
     vehicleMake: row.vehicle_make,
     vehicleModel: row.vehicle_model,
     vehicleColor: row.vehicle_color,
@@ -41,6 +46,13 @@ function formatDriver(row: any) {
     rating: parseFloat(row.rating),
     totalRides: row.total_rides,
     activeRides: row.active_rides ?? 0,
+    gpsLive: fresh,
+    location: fresh && row.current_lat != null && row.current_lng != null ? {
+      latitude: parseFloat(row.current_lat),
+      longitude: parseFloat(row.current_lng),
+      heading: row.current_heading != null ? parseFloat(row.current_heading) : undefined,
+      updatedAt: new Date(updatedMs).toISOString(),
+    } : undefined,
   };
 }
 
@@ -82,6 +94,16 @@ function readDriver(body: any, partial: boolean): DriverInput {
     }
     values.phone = body.phone.trim();
   }
+  if (body.email !== undefined) {
+    if (typeof body.email !== 'string' || body.email.length > 254) {
+      return { error: "Check the driver's email address." };
+    }
+    const trimmedEmail = body.email.trim().toLowerCase();
+    if (trimmedEmail && !isEmail(trimmedEmail)) {
+      return { error: "Check the driver's email address." };
+    }
+    values.email = trimmedEmail || null;
+  }
   if (!optionalText('vehicleMake', 'vehicle_make', 100) || !optionalText('vehicleModel', 'vehicle_model', 100) ||
       !optionalText('vehicleColor', 'vehicle_color', 50) || !optionalText('licensePlate', 'license_plate', 20) ||
       !optionalText('permitNumber', 'permit_number', 50)) {
@@ -101,6 +123,7 @@ function readDriver(body: any, partial: boolean): DriverInput {
 }
 
 const plateTaken = (err: any) => err?.code === '23505' && String(err.constraint).includes('plate');
+const emailTaken = (err: any) => err?.code === '23505' && String(err.constraint).includes('email');
 
 // GET /owner/drivers
 router.get('/drivers', async (_req: Request, res: Response) => {
@@ -127,8 +150,15 @@ router.post('/drivers', async (req: Request, res: Response) => {
     );
     res.status(201).json(formatDriver(await loadDriver(rows[0].id)));
   } catch (err) {
-    if (!plateTaken(err)) throw err;
-    res.status(409).json({ message: 'Another driver already has this number plate.' });
+    if (plateTaken(err)) {
+      res.status(409).json({ message: 'Another driver already has this number plate.' });
+      return;
+    }
+    if (emailTaken(err)) {
+      res.status(409).json({ message: 'Another driver already uses this login email.' });
+      return;
+    }
+    throw err;
   }
 });
 
@@ -160,9 +190,70 @@ router.patch('/drivers/:id', async (req: Request, res: Response) => {
     );
     res.json(formatDriver(await loadDriver(driver.id)));
   } catch (err) {
-    if (!plateTaken(err)) throw err;
-    res.status(409).json({ message: 'Another driver already has this number plate.' });
+    if (plateTaken(err)) {
+      res.status(409).json({ message: 'Another driver already has this number plate.' });
+      return;
+    }
+    if (emailTaken(err)) {
+      res.status(409).json({ message: 'Another driver already uses this login email.' });
+      return;
+    }
+    throw err;
   }
+});
+
+// POST /owner/drivers/:id/location — update live GPS for a registered driver (e.g. owner driving)
+router.post('/drivers/:id/location', async (req: Request, res: Response) => {
+  const driver = await loadDriver(req.params.id as string);
+  if (!driver || driver.is_demo) {
+    res.status(404).json({ message: 'Driver not found' });
+    return;
+  }
+  const { lat, lng, heading, speed } = req.body ?? {};
+  if (!isCoord(lat, lng) || !isInExtendedZone(lat, lng)) {
+    res.status(400).json({ message: 'Valid GPS coordinates within BrugRide operating area are required.' });
+    return;
+  }
+  const safeHeading =
+    typeof heading === 'number' && Number.isFinite(heading) && heading >= 0 && heading <= 360
+      ? Math.round(heading * 10) / 10
+      : null;
+  const safeSpeed =
+    typeof speed === 'number' && Number.isFinite(speed) && speed >= 0 && speed <= 80
+      ? Math.round(speed * 100) / 100
+      : null;
+
+  const { rows } = await pool.query(
+    `UPDATE drivers
+     SET current_lat = $1,
+         current_lng = $2,
+         current_heading = COALESCE($3, current_heading),
+         current_speed = $4,
+         location_updated_at = NOW()
+     WHERE id = $5
+     RETURNING location_updated_at`,
+    [lat, lng, safeHeading, safeSpeed, driver.id]
+  );
+  res.json({ ok: true, updatedAt: rows[0]?.location_updated_at ?? new Date().toISOString() });
+});
+
+// GET /owner/whatsapp/status & POST /owner/whatsapp/test
+router.get('/whatsapp/status', (_req: Request, res: Response) => {
+  res.json(getWhatsAppStatus());
+});
+
+router.post('/whatsapp/test', async (_req: Request, res: Response) => {
+  const status = getWhatsAppStatus();
+  if (!status.configured) {
+    res.status(400).json({
+      message: 'WhatsApp API is not configured yet. Add Meta WhatsApp Cloud API or Twilio keys + WHATSAPP_OWNER_TO in Render.',
+    });
+    return;
+  }
+  const result = await sendWhatsAppToOwners(
+    `🚕 *BrugRide WhatsApp Dispatch Alerts Active!*\nNew taxi orders from mobile & brugride.be will arrive here right away.\n👉 ${config.publicUrl}`
+  );
+  res.json(result);
 });
 
 // DELETE /owner/drivers/:id — a driver who has driven stays on record, switched off
@@ -247,6 +338,16 @@ router.get('/rides/:id', async (req: Request, res: Response) => {
   res.json(formatOwnerRide(ride));
 });
 
+// GET /owner/rides/:id/live — ride + live driver GPS + road route polylines + live ETA
+router.get('/rides/:id/live', async (req: Request, res: Response) => {
+  const ride = await loadRide(req.params.id as string);
+  if (!ride) {
+    res.status(404).json({ message: 'Ride not found' });
+    return;
+  }
+  res.json(await buildLiveRideState(ride, 'owner'));
+});
+
 class AssignError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -298,6 +399,7 @@ async function assignDriver(rideId: string, driverId: string, ownerId: string) {
 
   const ride = (await loadRide(rideId))!;
   notifyCustomerOfDriver(ride, previous);
+  notifyDriverOfAssignment(ride);
   return ride;
 }
 

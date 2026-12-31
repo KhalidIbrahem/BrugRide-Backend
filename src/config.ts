@@ -121,6 +121,29 @@ export const config = {
       .split(',').map((s) => s.trim()).filter(Boolean),
   },
 
+  /**
+   * Automatic WhatsApp alerts for new ride requests, cancellations, and driver assignments.
+   * Supports BOTH Meta WhatsApp Cloud API and Twilio WhatsApp — auto-activates whichever
+   * credentials are set in the environment.
+   */
+  whatsapp: {
+    ownerTo: (process.env.WHATSAPP_OWNER_TO || '')
+      .split(',').map((s) => s.trim()).filter(Boolean),
+    notifyDrivers: process.env.WHATSAPP_NOTIFY_DRIVERS !== 'false',
+    ownerEmailAlerts: process.env.OWNER_EMAIL_ALERTS !== 'false',
+    meta: {
+      token: (process.env.WHATSAPP_META_TOKEN || '').trim(),
+      phoneNumberId: (process.env.WHATSAPP_META_PHONE_ID || '').trim(),
+      templateName: (process.env.WHATSAPP_META_TEMPLATE || '').trim(),
+      templateLang: (process.env.WHATSAPP_META_TEMPLATE_LANG || 'en').trim(),
+    },
+    twilio: {
+      accountSid: (process.env.TWILIO_ACCOUNT_SID || '').trim(),
+      authToken: (process.env.TWILIO_AUTH_TOKEN || '').trim(),
+      from: (process.env.TWILIO_WHATSAPP_FROM || '').trim(),
+    },
+  },
+
   /** Unassigned ASAP app rides older than this are auto-expired so they don't clog Dispatch or lock out riders. */
   rideSearchExpiryMinutes: Math.max(15, parseInt(process.env.RIDE_SEARCH_EXPIRY_MINUTES || '120', 10) || 120),
 };
@@ -140,6 +163,12 @@ export const isOwnerEmail = (email: string) => config.ownerEmails.includes(email
 export const emailConfigured = Boolean(
   config.smtp.host && config.smtp.user && config.smtp.pass && config.smtp.from
 );
+
+export const whatsappProvider = (): 'meta' | 'twilio' | null => {
+  if (config.whatsapp.meta.token && config.whatsapp.meta.phoneNumberId) return 'meta';
+  if (config.whatsapp.twilio.accountSid && config.whatsapp.twilio.authToken && config.whatsapp.twilio.from) return 'twilio';
+  return null;
+};
 
 /** Refuse to run in production with settings that would be unsafe or broken. */
 export function assertProductionConfig() {

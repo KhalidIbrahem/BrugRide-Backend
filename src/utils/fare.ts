@@ -2,6 +2,7 @@ import { config } from '../config';
 import { TtlCache } from './cache';
 
 const routeCache = new TtlCache<{ km: number; minutes: number }>(500, 5 * 60_000);
+const routeGeometryCache = new TtlCache<{ km: number; minutes: number; coordinates: [number, number][] }>(400, 60_000);
 
 /**
  * Tariffs as published on brugride.be: the vehicle classes and metered formula of the
@@ -137,6 +138,54 @@ async function roadRoute(pickup: Point, dropoff: Point): Promise<{ km: number; m
   }
   const km = haversineDistance(pickup.lat, pickup.lng, dropoff.lat, dropoff.lng) * 1.3;
   return { km, minutes: Math.round(1.5 * km + 5) };
+}
+
+/**
+ * Driving route with road polyline geometry (`[lat, lng][]` for Leaflet) plus live ETA & km.
+ * Cached for 60s at 4-decimal precision (~11m) to keep live tracking snappy without hammering OSRM.
+ */
+export async function roadRouteWithGeometry(
+  from: Point,
+  to: Point
+): Promise<{ km: number; minutes: number; coordinates: [number, number][] }> {
+  const cacheKey = `${from.lat.toFixed(4)},${from.lng.toFixed(4)}->${to.lat.toFixed(4)},${to.lng.toFixed(4)}`;
+  const cached = routeGeometryCache.get(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const url = `${config.routerUrl}/route/v1/driving/${from.lng},${from.lat};${to.lng},${to.lat}?overview=simplified&geometries=geojson`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(4500), headers: { 'User-Agent': 'BrugRide/1.0' } });
+    const route = res.ok ? (await res.json() as any)?.routes?.[0] : null;
+    const rawCoords: unknown = route?.geometry?.coordinates;
+    if (route && Number.isFinite(route.distance) && Number.isFinite(route.duration) && Array.isArray(rawCoords) && rawCoords.length >= 2) {
+      const coordinates: [number, number][] = [];
+      for (const pair of rawCoords) {
+        if (Array.isArray(pair) && pair.length >= 2 && Number.isFinite(pair[0]) && Number.isFinite(pair[1])) {
+          // GeoJSON uses [lng, lat]; convert to [lat, lng] for Leaflet
+          coordinates.push([pair[1], pair[0]]);
+        }
+      }
+      if (coordinates.length >= 2) {
+        const result = {
+          km: Math.round((route.distance / 1000) * 10) / 10,
+          minutes: Math.max(1, Math.round(route.duration / 60)),
+          coordinates,
+        };
+        routeGeometryCache.set(cacheKey, result);
+        return result;
+      }
+    }
+  } catch {
+    // Fall back to direct line estimate when OSRM is temporarily unavailable
+  }
+
+  const straightKm = haversineDistance(from.lat, from.lng, to.lat, to.lng);
+  const km = Math.round(straightKm * 1.3 * 10) / 10;
+  return {
+    km,
+    minutes: Math.max(1, Math.round(1.5 * km + 2)),
+    coordinates: [[from.lat, from.lng], [to.lat, to.lng]],
+  };
 }
 
 const meteredFare = (type: VehicleType, km: number, night: boolean) => {

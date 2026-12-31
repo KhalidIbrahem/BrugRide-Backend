@@ -4,7 +4,7 @@ import { pool } from '../db/pool';
 import { signToken } from '../utils/jwt';
 import { sendVerificationEmail } from '../utils/email';
 import { config, isOwnerEmail } from '../config';
-import { requireAuth } from '../middleware/auth';
+import { findDriverForEmail, requireAuth } from '../middleware/auth';
 import { canonicalEmail, isDisposableEmail, isEmail, isPhone, isText, isUuid } from '../utils/validate';
 import { getClientIp, verifyTurnstile } from '../utils/turnstile';
 
@@ -164,7 +164,7 @@ router.post('/verify', async (req: Request, res: Response) => {
 
   res.json({
     token,
-    user: formatUser(user),
+    user: await formatUser(user),
   });
 });
 
@@ -192,7 +192,7 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
     res.status(404).json({ message: 'User not found' });
     return;
   }
-  res.json(formatUser(rows[0]));
+  res.json(await formatUser(rows[0]));
 });
 
 // PATCH /auth/me
@@ -238,7 +238,7 @@ router.patch('/me', requireAuth, async (req: Request, res: Response) => {
     values
   );
 
-  res.json(formatUser(rows[0]));
+  res.json(await formatUser(rows[0]));
 });
 
 // DELETE /auth/me
@@ -255,11 +255,15 @@ router.delete('/me', requireAuth, async (req: Request, res: Response) => {
   res.json({ message: 'Account deleted' });
 });
 
-function formatUser(row: any) {
+async function formatUser(row: any) {
+  const owner = isOwnerEmail(row.email);
+  const driverId = await findDriverForEmail(row.email);
+  const role: 'owner' | 'driver' | 'customer' = owner ? 'owner' : driverId ? 'driver' : 'customer';
   return {
     id: row.id,
     email: row.email,
-    role: isOwnerEmail(row.email) ? 'owner' : 'customer',
+    role,
+    driverId: driverId || undefined,
     firstName: row.first_name,
     lastName: row.last_name,
     phone: row.phone || undefined,

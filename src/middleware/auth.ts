@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { verifyToken } from '../utils/jwt';
 import { pool } from '../db/pool';
-import { isOwnerEmail } from '../config';
+import { config, isOwnerEmail } from '../config';
 import { isUuid } from '../utils/validate';
 
 declare global {
@@ -9,8 +9,29 @@ declare global {
     interface Request {
       userId?: string;
       userEmail?: string;
+      driverId?: string;
     }
   }
+}
+
+/** Resolves the active driver record linked to a signed-in email (or the owner's driver row). */
+export async function findDriverForEmail(email: string): Promise<string | null> {
+  const normalized = email.trim().toLowerCase();
+  const { rows } = await pool.query(
+    `SELECT id FROM drivers
+     WHERE LOWER(email) = $1 AND is_active = true AND (NOT is_demo OR $2::boolean)
+     LIMIT 1`,
+    [normalized, config.demoRides]
+  );
+  if (rows[0]?.id) return rows[0].id as string;
+
+  if (isOwnerEmail(normalized)) {
+    const { rows: ownerRows } = await pool.query(
+      `SELECT id FROM drivers WHERE is_owner = true AND is_active = true LIMIT 1`
+    );
+    if (ownerRows[0]?.id) return ownerRows[0].id as string;
+  }
+  return null;
 }
 
 export async function requireAuth(req: Request, res: Response, next: NextFunction) {
@@ -66,4 +87,23 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
 export function requireOwner(req: Request, res: Response, next: NextFunction) {
   if (req.userEmail && isOwnerEmail(req.userEmail)) next();
   else res.status(403).json({ message: 'Only the BrugRide owner can do this.' });
+}
+
+/** Active registered BrugRide drivers (and owners linked to a driver profile). Use after requireAuth. */
+export async function requireDriver(req: Request, res: Response, next: NextFunction) {
+  if (!req.userEmail) {
+    res.status(403).json({ message: 'Only registered BrugRide drivers can do this.' });
+    return;
+  }
+  try {
+    const driverId = await findDriverForEmail(req.userEmail);
+    if (!driverId) {
+      res.status(403).json({ message: 'Only registered BrugRide drivers can do this.' });
+      return;
+    }
+    req.driverId = driverId;
+    next();
+  } catch (err) {
+    next(err);
+  }
 }

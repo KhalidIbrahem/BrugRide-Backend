@@ -1,8 +1,10 @@
 import { company, config } from '../config';
+import { pool } from '../db/pool';
 import { emailLayout, esc, sendMail, sendMailWithRetry } from './email';
 import { VEHICLE_CLASSES, type VehicleType } from './fare';
 import { sendPushToOwners, sendPushToUser } from './push';
 import { customerOf, driverName, pickupTime, rideReference, trackUrl, vehicleLabel, type RideRow } from './rideData';
+import { normalizeWhatsAppDigits, sendWhatsAppToOwners, sendWhatsAppToPhone } from './whatsapp';
 
 /** A notification must never break the booking it belongs to, but failures are logged with full diagnostics. */
 const deliver = (what: string, send: Promise<unknown>) =>
@@ -56,28 +58,50 @@ async function sendTelegramToOwners(text: string): Promise<void> {
   );
 }
 
-/** Tell the owners that a customer asked for a ride — via Web Push, optional Telegram, and Email. */
+/** Tell the owners that a customer asked for a ride — via WhatsApp, Web Push, optional Telegram, and Email. */
 export function notifyOwnersOfRequest(ride: RideRow) {
   const customer = customerOf(ride);
   const web = ride.source === 'web';
   const fare = Number(ride.fare);
-  const priceText = fare > 0 ? ` (€${fare.toFixed(0)})` : '';
+  const priceText = fare > 0 ? `€${fare.toFixed(0)}${ride.fixed_route ? ' (fixed)' : ''}` : '';
   const when = pickupTime(ride.pickup_at);
+  const ref = rideReference(ride.id);
 
-  // 1. Instant Web Push alert to all subscribed owner phones/browsers
+  // 1. Instant WhatsApp alert (Meta Cloud API or Twilio WhatsApp)
+  const whatsappText = [
+    `🚕 *${web ? 'NEW WEBSITE BOOKING' : 'NEW TAXI REQUEST (NOW)'}* (${ref})`,
+    `👤 ${customer.name}`,
+    customer.phone ? `📞 ${customer.phone}` : '',
+    when ? `🕒 Pickup: ${when}` : '🕒 Pickup: NOW',
+    `📍 From: ${ride.pickup_address}`,
+    `🏁 To: ${ride.dropoff_address}`,
+    `🚘 ${vehicleName(ride.vehicle_type)}${priceText ? ` · ${priceText}` : ''}`,
+    ride.note ? `📝 ${ride.note}` : '',
+    `👉 Open Dispatch: ${config.publicUrl}`,
+  ].filter(Boolean).join('\n');
+
+  deliver('New ride WhatsApp', sendWhatsAppToOwners(whatsappText, [
+    customer.name,
+    customer.phone || 'Not provided',
+    ride.pickup_address,
+    ride.dropoff_address,
+    `${when || 'NOW'}${priceText ? ` · ${priceText}` : ''}`,
+  ]));
+
+  // 2. Instant Web Push alert to all subscribed owner phones/browsers
   deliver('New ride push', sendPushToOwners({
     title: web ? 'New website booking!' : 'New taxi request!',
-    body: `${customer.name}: ${ride.pickup_address} → ${ride.dropoff_address}${priceText}${when ? ` · ${when}` : ' · NOW'}`,
+    body: `${customer.name}: ${ride.pickup_address} → ${ride.dropoff_address}${priceText ? ` (${priceText})` : ''}${when ? ` · ${when}` : ' · NOW'}`,
     url: '/',
     tag: `ride-request-${ride.id}`,
     rideId: ride.id,
     requireInteraction: true,
   }));
 
-  // 2. Instant Telegram alert (when configured)
+  // 3. Instant Telegram alert (when configured)
   const lines: [string, unknown][] = [
     ['Customer', customer.name], ['Phone', customer.phone], ['Email', customer.email], ...rideLines(ride),
-    ['Reference', rideReference(ride.id)],
+    ['Reference', ref],
   ];
   const where = web ? 'on brugride.be' : 'in the BrugRide app';
   const plainSummary = lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n');
@@ -86,8 +110,8 @@ export function notifyOwnersOfRequest(ride: RideRow) {
     `🚕 ${web ? 'NEW WEBSITE BOOKING' : 'NEW APP RIDE REQUEST'}\n\n${plainSummary}\n\nOpen Dispatch: ${config.publicUrl}`
   ));
 
-  // 3. Email notification with retry
-  if (!config.ownerEmails.length) return;
+  // 4. Email notification with retry (can be turned off with OWNER_EMAIL_ALERTS=false once WhatsApp is primary)
+  if (!config.whatsapp.ownerEmailAlerts || !config.ownerEmails.length) return;
   return deliver('New ride email', sendMailWithRetry({
     to: config.ownerEmails,
     subject: `${web ? 'New website booking' : 'New ride request'}: ${ride.pickup_address} → ${ride.dropoff_address}`,
@@ -99,9 +123,71 @@ export function notifyOwnersOfRequest(ride: RideRow) {
   }));
 }
 
+/** Tell an assigned driver (via WhatsApp + Web Push) that a ride has been given to them. */
+export function notifyDriverOfAssignment(ride: RideRow) {
+  const driver = driverName(ride);
+  if (!driver) return;
+  const customer = customerOf(ride);
+  const when = pickupTime(ride.pickup_at);
+  const fare = Number(ride.fare);
+  const priceText = fare > 0 ? `€${fare.toFixed(0)}` : '';
+
+  if (config.whatsapp.notifyDrivers && ride.d_phone) {
+    const driverDigits = normalizeWhatsAppDigits(ride.d_phone);
+    const ownerDigits = new Set(config.whatsapp.ownerTo.map(normalizeWhatsAppDigits).filter(Boolean));
+    // Avoid double-messaging the owner's own WhatsApp right after they assigned themselves
+    if (driverDigits && !ownerDigits.has(driverDigits)) {
+      const msg = [
+        `🚖 *NEW ASSIGNED RIDE* (${rideReference(ride.id)})`,
+        `👤 Customer: ${customer.name}${customer.phone ? ` (${customer.phone})` : ''}`,
+        when ? `🕒 Pickup: ${when}` : '🕒 Pickup: NOW',
+        `📍 From: ${ride.pickup_address}`,
+        `🏁 To: ${ride.dropoff_address}`,
+        priceText ? `💶 Fare: ${priceText}` : '',
+        ride.note ? `📝 ${ride.note}` : '',
+        `👉 Open Driver App & Live Map: ${config.publicUrl}`,
+      ].filter(Boolean).join('\n');
+      deliver('Driver assignment WhatsApp', sendWhatsAppToPhone(ride.d_phone, msg));
+    }
+  }
+
+  if (ride.d_email) {
+    deliver(
+      'Driver assignment push',
+      pool.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1', [ride.d_email]).then(({ rows }) => {
+        if (!rows[0]?.id) return;
+        return sendPushToUser(rows[0].id, {
+          title: 'New ride assigned to you!',
+          body: `${customer.name}: ${ride.pickup_address} → ${ride.dropoff_address}${when ? ` · ${when}` : ' · NOW'}`,
+          url: '/',
+          tag: `driver-assigned-${ride.id}`,
+          rideId: ride.id,
+          requireInteraction: true,
+        });
+      })
+    );
+  }
+}
+
 export function notifyOwnersOfCancellation(ride: RideRow) {
   const customer = customerOf(ride);
   const driver = driverName(ride);
+
+  const whatsappCancel = [
+    `❌ *RIDE CANCELLED BY CUSTOMER* (${rideReference(ride.id)})`,
+    `👤 ${customer.name}`,
+    `📍 ${ride.pickup_address} → ${ride.dropoff_address}`,
+    driver ? `🚘 Planned driver: ${driver}` : '',
+  ].filter(Boolean).join('\n');
+  deliver('Cancellation WhatsApp', sendWhatsAppToOwners(whatsappCancel));
+
+  if (config.whatsapp.notifyDrivers && ride.d_phone) {
+    const driverDigits = normalizeWhatsAppDigits(ride.d_phone);
+    const ownerDigits = new Set(config.whatsapp.ownerTo.map(normalizeWhatsAppDigits).filter(Boolean));
+    if (driverDigits && !ownerDigits.has(driverDigits)) {
+      deliver('Driver cancellation WhatsApp', sendWhatsAppToPhone(ride.d_phone, whatsappCancel));
+    }
+  }
 
   deliver('Cancellation push', sendPushToOwners({
     title: 'Ride cancelled by customer',
@@ -115,7 +201,7 @@ export function notifyOwnersOfCancellation(ride: RideRow) {
     `❌ RIDE CANCELLED BY CUSTOMER\nCustomer: ${customer.name}\nFrom: ${ride.pickup_address}\nTo: ${ride.dropoff_address}${driver ? `\nPlanned driver: ${driver}` : ''}`
   ));
 
-  if (!config.ownerEmails.length) return;
+  if (!config.whatsapp.ownerEmailAlerts || !config.ownerEmails.length) return;
   return deliver('Cancellation email', sendMailWithRetry({
     to: config.ownerEmails,
     subject: `Ride cancelled by the customer: ${ride.pickup_address}`,
@@ -157,12 +243,12 @@ export function notifyCustomerOfDriver(ride: RideRow, previousDriver?: string) {
   return deliver('Driver email', sendMailWithRetry({
     to: email,
     subject: previousDriver ? `Your BrugRide driver has changed: ${driver}` : `Your BrugRide driver: ${driver}`,
-    text: `${intro}\n\n${lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n')}\n\nBefore you get in, check that the driver and the number plate match.\nFollow your ride: ${link}\nQuestions? Call BrugRide: ${company.phoneDisplay}`,
+    text: `${intro}\n\n${lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n')}\n\nBefore you get in, check that the driver and the number plate match.\nTrack your driver live on the map: ${link}\nQuestions? Call BrugRide: ${company.phoneDisplay}`,
     html: emailLayout(`
       <p style="margin: 0 0 16px;">${esc(intro)}</p>
       <table style="border-collapse: collapse; font-size: 15px;">${lines.map(([k, v]) => row(k, v)).join('')}</table>
       <p style="margin: 16px 0; padding: 12px; background: #fef3c7; border-radius: 10px;">Before you get in, check that the driver and the number plate match.</p>
-      <p style="margin: 0;"><a href="${esc(link)}" style="background: #f59e0b; color: #000; font-weight: 700; padding: 12px 20px; border-radius: 10px; text-decoration: none;">Follow your ride</a></p>
+      <p style="margin: 0;"><a href="${esc(link)}" style="background: #f59e0b; color: #000; font-weight: 700; padding: 12px 20px; border-radius: 10px; text-decoration: none;">Track your driver live</a></p>
       <p style="margin: 16px 0 0;">Questions? Call BrugRide: <a href="tel:${company.phone}">${company.phoneDisplay}</a></p>`),
   }));
 }
@@ -215,20 +301,18 @@ export function notifyCustomerOfBooking(ride: RideRow) {
   const { email, name } = customerOf(ride);
   if (!email) return;
   const link = trackUrl(ride.track_token);
-  // The trip only. The free-text note stays out, so this email cannot be used to send
-  // someone else's words to an address that never asked for them.
   const lines: [string, unknown][] = [
     ['Reference', rideReference(ride.id)], ...rideLines(ride).filter(([label]) => label !== 'Note'),
   ];
   return deliver('Booking received email', sendMailWithRetry({
     to: email,
     subject: `BrugRide received your booking request (${rideReference(ride.id)})`,
-    text: `Hello ${name},\n\nBrugRide received your booking request.\n\n${lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n')}\n\nYour driver's name, car and number plate appear on this page as soon as BrugRide confirms them:\n${link}\n\nNeed to change something? Call BrugRide: ${company.phoneDisplay}`,
+    text: `Hello ${name},\n\nBrugRide received your booking request.\n\n${lines.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join('\n')}\n\nYour driver's name, car, number plate and live map appear on this page as soon as BrugRide confirms them:\n${link}\n\nNeed to change something? Call BrugRide: ${company.phoneDisplay}`,
     html: emailLayout(`
       <p style="margin: 0 0 16px;">Hello ${esc(name)},<br><b>BrugRide received your booking request.</b></p>
       <table style="border-collapse: collapse; font-size: 15px;">${lines.map(([k, v]) => row(k, v)).join('')}</table>
-      <p style="margin: 16px 0;">Your driver's name, car and number plate appear on your booking page as soon as BrugRide confirms them.</p>
-      <p style="margin: 0;"><a href="${esc(link)}" style="background: #f59e0b; color: #000; font-weight: 700; padding: 12px 20px; border-radius: 10px; text-decoration: none;">Follow your booking</a></p>
+      <p style="margin: 16px 0;">Your driver's name, car, number plate and live map appear on your booking page as soon as BrugRide confirms them.</p>
+      <p style="margin: 0;"><a href="${esc(link)}" style="background: #f59e0b; color: #000; font-weight: 700; padding: 12px 20px; border-radius: 10px; text-decoration: none;">Follow your booking live</a></p>
       <p style="margin: 16px 0 0;">Need to change something? Call BrugRide: <a href="tel:${company.phone}">${company.phoneDisplay}</a></p>`),
   }));
 }
@@ -242,6 +326,9 @@ export type WebsiteMessage = { name: string; email: string; phone?: string; subj
 export function sendWebsiteMessage(msg: WebsiteMessage) {
   const subject = msg.subject?.trim() || 'Question';
   const lines: [string, unknown][] = [['Name', msg.name], ['Email', msg.email], ['Phone', msg.phone], ['Subject', subject]];
+  deliver('Website message WhatsApp', sendWhatsAppToOwners(
+    `💬 *WEBSITE MESSAGE*\n👤 ${msg.name}\n✉️ ${msg.email}${msg.phone ? `\n📞 ${msg.phone}` : ''}\n📌 ${subject}\n\n${msg.message.slice(0, 600)}`
+  ));
   return sendMail({
     to: config.ownerEmails,
     replyTo: msg.email,

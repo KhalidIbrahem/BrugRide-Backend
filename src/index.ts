@@ -1,8 +1,9 @@
 import express from 'express';
+import path from 'path';
 import cors from 'cors';
 import helmet from 'helmet';
 import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
-import { assertProductionConfig, company, config, emailConfigured } from './config';
+import { assertProductionConfig, company, config, emailConfigured, whatsappProvider } from './config';
 import { runMigrations } from './db/migrate';
 
 import authRoutes from './routes/auth';
@@ -12,6 +13,7 @@ import placesRoutes from './routes/places';
 import safetyRoutes from './routes/safety';
 import geoRoutes from './routes/geo';
 import ownerRoutes from './routes/owner';
+import driverRoutes from './routes/driver';
 import websiteRoutes from './routes/website';
 import pushRoutes from './routes/push';
 import { initPush } from './utils/push';
@@ -23,7 +25,7 @@ import { webApp } from './web';
 const app = express();
 app.set('trust proxy', config.trustProxy);
 
-// Security headers & CSP (allows Cloudflare Turnstile scripts/frames/connections)
+// Security headers & CSP (allows Cloudflare Turnstile + CartoDB/OSM map tiles only)
 app.use(helmet({
   contentSecurityPolicy: {
     directives: {
@@ -31,6 +33,7 @@ app.use(helmet({
       scriptSrc: ["'self'", 'https://challenges.cloudflare.com'],
       frameSrc: ["'self'", 'https://challenges.cloudflare.com'],
       connectSrc: ["'self'", 'https://challenges.cloudflare.com'],
+      imgSrc: ["'self'", 'data:', 'https://*.basemaps.cartocdn.com', 'https://tile.openstreetmap.org'],
       objectSrc: ["'none'"],
       frameAncestors: ["'none'"],
       // Forcing https would break the app on a local network address
@@ -86,6 +89,7 @@ app.use('/v1/auth/code', limit(15 * 60_000, 10, 'Too many verification requests.
 app.use('/v1/auth/verify', limit(15 * 60_000, 50, 'Too many attempts. Try again in 15 minutes.'));
 app.use('/v1/geo', limit(60_000, 30, 'Too many address lookups. Please slow down.'));
 app.use('/v1/rides/estimate', limit(60_000, 20, 'Too many fare requests. Please slow down.'));
+app.use('/v1/rides/route-preview', limit(60_000, 30, 'Too many route lookups. Please slow down.'));
 // Strict IP-level limits on ride creation and cancellation (non-POST requests skipped)
 app.post('/v1/rides', rateLimit({
   windowMs: 60 * 60_000,
@@ -146,13 +150,21 @@ app.use('/v1/places', placesRoutes);
 app.use('/v1/safety', safetyRoutes);
 app.use('/v1/geo', geoRoutes);
 app.use('/v1/owner', ownerRoutes);
+app.use('/v1/driver', driverRoutes);
 app.use('/v1/web', websiteRoutes);
 app.use('/v1/push', pushRoutes);
 app.use('/v1', (_req, res) => {
   res.status(404).json({ message: 'Not found' });
 });
 
-// Public page that shows who is driving a ride
+// Self-hosted Leaflet assets for the public /track/:token live map (zero external script CDN)
+const leafletDist = path.dirname(require.resolve('leaflet/dist/leaflet.js'));
+app.use('/vendor/leaflet', express.static(leafletDist, {
+  maxAge: '30d',
+  immutable: true,
+}));
+
+// Public page that shows who is driving a ride + live map
 app.use(trackPage());
 
 // Customer app + install page
@@ -183,6 +195,12 @@ async function start() {
     else if (config.ownerEmails.length) console.log(`Bookings go to the owner: ${config.ownerEmails.join(', ')}`);
     else console.log('OWNER_EMAILS is NOT set: nobody can give rides to a driver. Add it to .env.');
     console.log('Web Push notifications are READY.');
+    const wa = whatsappProvider();
+    if (wa && config.whatsapp.ownerTo.length) {
+      console.log(`WhatsApp alerts are ON via ${wa} (${config.whatsapp.ownerTo.length} owner recipient(s)).`);
+    } else {
+      console.log('WhatsApp alerts are NOT configured yet (add Meta WhatsApp Cloud API or Twilio env vars + WHATSAPP_OWNER_TO).');
+    }
     if (config.telegram.botToken && config.telegram.chatIds.length) {
       console.log(`Telegram alerts are ON (${config.telegram.chatIds.length} chat(s)).`);
     }

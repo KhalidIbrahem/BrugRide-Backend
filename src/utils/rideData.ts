@@ -1,13 +1,22 @@
 import { pool } from '../db/pool';
 import { company, config } from '../config';
+import { roadRouteWithGeometry } from './fare';
 
-/** One ride with its driver, payment method, customer and the list of drivers it has had. */
+/** Only expose live driver GPS while the ride is active and the driver pinged within 10 minutes. */
+export const DRIVER_GPS_FRESH_MS = 10 * 60_000;
+const ACTIVE_STATUSES = new Set(['driver_assigned', 'driver_arriving', 'in_progress']);
+
+/** One ride with its driver, live driver telemetry, payment method, customer and driver history. */
 export const RIDE_SELECT = `
   SELECT r.*,
     d.first_name AS d_first_name, d.last_name AS d_last_name, d.phone AS d_phone,
+    d.email AS d_email,
     d.avatar_url AS d_avatar_url, d.rating AS d_rating, d.total_rides AS d_total_rides,
     d.vehicle_make, d.vehicle_model, d.vehicle_color, d.license_plate,
     d.permit_number AS d_permit_number, d.is_owner AS d_is_owner,
+    d.current_lat AS d_current_lat, d.current_lng AS d_current_lng,
+    d.current_heading AS d_current_heading, d.current_speed AS d_current_speed,
+    d.location_updated_at AS d_location_updated_at,
     pm.id AS pm_id, pm.type AS pm_type, pm.label AS pm_label, pm.last4 AS pm_last4, pm.is_default AS pm_is_default,
     u.email AS u_email, u.first_name AS u_first_name, u.last_name AS u_last_name, u.phone AS u_phone,
     (SELECT COALESCE(json_agg(json_build_object(
@@ -20,6 +29,14 @@ export const RIDE_SELECT = `
   LEFT JOIN users u ON r.user_id = u.id`;
 
 export type RideRow = Record<string, any>;
+
+export type DriverLocation = {
+  latitude: number;
+  longitude: number;
+  heading?: number;
+  speed?: number;
+  updatedAt: string;
+};
 
 export async function loadRide(id: string): Promise<RideRow | null> {
   const { rows } = await pool.query(`${RIDE_SELECT} WHERE r.id = $1`, [id]);
@@ -46,6 +63,23 @@ export const vehicleLabel = (row: { vehicle_color?: string; vehicle_make?: strin
   [row.vehicle_color, row.vehicle_make, row.vehicle_model].filter(Boolean).join(' ');
 
 const coord = (v: unknown) => (v === null || v === undefined ? 0 : parseFloat(v as string));
+const hasCoords = (lat: unknown, lng: unknown) =>
+  lat !== null && lat !== undefined && lng !== null && lng !== undefined && (parseFloat(lat as string) !== 0 || parseFloat(lng as string) !== 0);
+
+/** Live driver GPS coordinates — strictly gated to active rides and fresh (<10 min) pings. */
+export function formatDriverLocation(row: RideRow): DriverLocation | undefined {
+  if (!ACTIVE_STATUSES.has(row.status)) return undefined;
+  if (!hasCoords(row.d_current_lat, row.d_current_lng) || !row.d_location_updated_at) return undefined;
+  const updatedMs = new Date(row.d_location_updated_at).getTime();
+  if (!Number.isFinite(updatedMs) || Date.now() - updatedMs > DRIVER_GPS_FRESH_MS) return undefined;
+  return {
+    latitude: parseFloat(row.d_current_lat),
+    longitude: parseFloat(row.d_current_lng),
+    heading: row.d_current_heading !== null && row.d_current_heading !== undefined ? parseFloat(row.d_current_heading) : undefined,
+    speed: row.d_current_speed !== null && row.d_current_speed !== undefined ? parseFloat(row.d_current_speed) : undefined,
+    updatedAt: new Date(updatedMs).toISOString(),
+  };
+}
 
 function isDriverInfoMasked(row: RideRow): boolean {
   if (row.status === 'cancelled') return true;
@@ -94,6 +128,7 @@ export function formatRide(row: RideRow) {
     vehicleType: row.vehicle_type,
     status: row.status,
     driver: formatDriver(row, isDriverInfoMasked(row)),
+    driverLocation: formatDriverLocation(row),
     /** Every driver this ride has had, oldest first. More than one means the driver changed. */
     driverHistory: row.driver_events ?? [],
     fare: parseFloat(row.fare),
@@ -137,6 +172,70 @@ export function formatOwnerRide(row: RideRow) {
     reference: rideReference(row.id),
     customer: customerOf(row),
     cancelReason: row.cancel_reason || undefined,
+  };
+}
+
+/** A ride as the assigned driver sees it: customer name & phone (no customer email). */
+export function formatDriverRide(row: RideRow) {
+  const c = customerOf(row);
+  return {
+    ...formatRide(row),
+    driver: formatDriver(row, false),
+    source: row.source as 'app' | 'phone' | 'web',
+    reference: rideReference(row.id),
+    customer: { name: c.name, phone: c.phone },
+    cancelReason: row.cancel_reason || undefined,
+  };
+}
+
+/** Builds live Uber-style tracking payload: ride + fresh driver GPS + road route polylines + live ETA. */
+export async function buildLiveRideState(row: RideRow, view: 'customer' | 'owner' | 'driver') {
+  const ride =
+    view === 'owner'
+      ? formatOwnerRide(row)
+      : view === 'driver'
+        ? formatDriverRide(row)
+        : formatRide(row);
+
+  const ended = row.status === 'completed' || row.status === 'cancelled';
+  if (ended) {
+    return {
+      ride,
+      driverLocation: null,
+      tripRoute: null,
+      activeRoute: null,
+      etaMinutes: null,
+      remainingKm: null,
+    };
+  }
+
+  const driverLocation = formatDriverLocation(row) ?? null;
+  const hasPickup = hasCoords(row.pickup_lat, row.pickup_lng);
+  const hasDropoff = hasCoords(row.dropoff_lat, row.dropoff_lng);
+  const pickupPt = hasPickup ? { lat: coord(row.pickup_lat), lng: coord(row.pickup_lng) } : null;
+  const dropoffPt = hasDropoff ? { lat: coord(row.dropoff_lat), lng: coord(row.dropoff_lng) } : null;
+
+  const tripRoutePromise = pickupPt && dropoffPt ? roadRouteWithGeometry(pickupPt, dropoffPt) : Promise.resolve(null);
+
+  let activeLegPromise: Promise<{ km: number; minutes: number; coordinates: [number, number][] } | null> = Promise.resolve(null);
+  if (driverLocation) {
+    const driverPt = { lat: driverLocation.latitude, lng: driverLocation.longitude };
+    if ((row.status === 'driver_assigned' || row.status === 'driver_arriving') && pickupPt) {
+      activeLegPromise = roadRouteWithGeometry(driverPt, pickupPt);
+    } else if (row.status === 'in_progress' && dropoffPt) {
+      activeLegPromise = roadRouteWithGeometry(driverPt, dropoffPt);
+    }
+  }
+
+  const [tripRoute, activeLeg] = await Promise.all([tripRoutePromise, activeLegPromise]);
+
+  return {
+    ride,
+    driverLocation,
+    tripRoute: tripRoute?.coordinates ?? null,
+    activeRoute: activeLeg?.coordinates ?? null,
+    etaMinutes: activeLeg?.minutes ?? (row.status === 'in_progress' ? tripRoute?.minutes ?? null : null),
+    remainingKm: activeLeg?.km ?? (row.status === 'in_progress' ? tripRoute?.km ?? null : null),
   };
 }
 

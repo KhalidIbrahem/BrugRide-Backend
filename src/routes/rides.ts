@@ -5,8 +5,8 @@ import { requireAuth } from '../middleware/auth';
 import { company, config } from '../config';
 import { canonicalEmail, isCoord, isPhone, isText, isUuid } from '../utils/validate';
 import { validateRideCoords } from '../utils/geofence';
-import { isVehicleType, quote } from '../utils/fare';
-import { RIDE_SELECT, expireStaleSearchingRides, formatRide, loadRide, recordCompletion, vehicleLabel } from '../utils/rideData';
+import { isVehicleType, quote, roadRouteWithGeometry } from '../utils/fare';
+import { RIDE_SELECT, buildLiveRideState, expireStaleSearchingRides, formatRide, loadRide, recordCompletion, vehicleLabel } from '../utils/rideData';
 import { notifyOwnersOfCancellation, notifyOwnersOfRequest } from '../utils/notify';
 
 const router = Router();
@@ -83,6 +83,24 @@ async function assignDemoDriver(rideId: string) {
     [rideId, driver.id, `${driver.first_name} ${driver.last_name}`.trim(), vehicleLabel(driver), driver.license_plate]
   );
 }
+
+// GET /rides/route-preview?pickupLat=&pickupLng=&dropoffLat=&dropoffLng=
+router.get('/route-preview', requireAuth, async (req: Request, res: Response) => {
+  const pickupLat = Number(req.query.pickupLat);
+  const pickupLng = Number(req.query.pickupLng);
+  const dropoffLat = Number(req.query.dropoffLat);
+  const dropoffLng = Number(req.query.dropoffLng);
+  if (!isCoord(pickupLat, pickupLng) || !isCoord(dropoffLat, dropoffLng)) {
+    res.status(400).json({ message: 'pickup and dropoff coordinates are required' });
+    return;
+  }
+  const area = validateRideCoords({ lat: pickupLat, lng: pickupLng }, { lat: dropoffLat, lng: dropoffLng });
+  if (!area.ok) {
+    res.status(400).json({ message: area.message });
+    return;
+  }
+  res.json(await roadRouteWithGeometry({ lat: pickupLat, lng: pickupLng }, { lat: dropoffLat, lng: dropoffLng }));
+});
 
 // POST /rides/estimate
 router.post('/estimate', requireAuth, async (req: Request, res: Response) => {
@@ -229,6 +247,18 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
   // A real ride waits for the owner to choose the driver.
   if (!config.demoRides) notifyOwnersOfRequest(ride);
   res.status(201).json(formatRide(ride));
+});
+
+// GET /rides/:id/live — customer live map state (driver GPS, road polylines, live ETA)
+router.get('/:id/live', requireAuth, async (req: Request, res: Response) => {
+  await advanceDemoRide(req.params.id as string, req.userId!);
+  await expireStaleSearchingRides();
+  const ride = await loadRide(req.params.id as string);
+  if (!ride || ride.user_id !== req.userId) {
+    res.status(404).json({ message: 'Ride not found' });
+    return;
+  }
+  res.json(await buildLiveRideState(ride, 'customer'));
 });
 
 // GET /rides/:id

@@ -266,6 +266,16 @@ CREATE TABLE IF NOT EXISTS abuse_events (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_abuse_events_lookup ON abuse_events(key_hash, event_type, created_at);
+
+-- Driver login email & live GPS telemetry for Uber-style real-time map tracking
+ALTER TABLE drivers ADD COLUMN IF NOT EXISTS email VARCHAR(255);
+ALTER TABLE drivers ADD COLUMN IF NOT EXISTS current_heading NUMERIC(5,1);
+ALTER TABLE drivers ADD COLUMN IF NOT EXISTS current_speed NUMERIC(6,2);
+ALTER TABLE drivers ADD COLUMN IF NOT EXISTS location_updated_at TIMESTAMPTZ;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_drivers_email_set
+  ON drivers (LOWER(email)) WHERE email IS NOT NULL AND email <> '';
+CREATE INDEX IF NOT EXISTS idx_drivers_live_location
+  ON drivers (location_updated_at DESC) WHERE is_active = true AND is_demo = false;
 `;
 
 // The owner of BrugRide drives himself, so he is the first driver. His name comes from the
